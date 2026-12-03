@@ -49,6 +49,7 @@ import json
 import logging
 import math
 import queue
+import re
 import struct
 import subprocess
 import sys
@@ -56,6 +57,7 @@ import threading
 import time
 import uuid
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from shutil import which
 from typing import Any
@@ -158,6 +160,166 @@ def resolve_ws_endpoint(endpoint: str) -> str:
     return urlunparse(parsed._replace(scheme=scheme, netloc=netloc, path=path, params="", query="", fragment=""))
 
 
+_PROMPT_LIST_SEP_RE = re.compile(r"[\s,，、;；:：·|]{1,4}")
+_PROMPT_LABEL_RE = re.compile(r"(?:热词参考|常用词参考)\s*[:：]\s*")
+_PROMPT_TOKEN_SPLIT_RE = re.compile(r"[\n\r,，、;；]+")
+
+
+def _extract_prompt_terms(system_prompt: str, hotwords: Sequence[str] = ()) -> tuple[str, ...]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in hotwords:
+        t = str(raw).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            terms.append(t)
+    if not terms and system_prompt:
+        cleaned = _PROMPT_LABEL_RE.sub("", system_prompt)
+        for piece in _PROMPT_TOKEN_SPLIT_RE.split(cleaned):
+            t = piece.strip()
+            if 2 <= len(t) <= 32 and t.lower() not in seen:
+                seen.add(t.lower())
+                terms.append(t)
+    return tuple(terms)
+
+
+def strip_prompt_echo(text: str, prompt_terms: Sequence[str], *, system_prompt: str = "") -> str:
+    """Strip verbatim system_prompt echo hallucinations from Confucius ASR output.
+
+    Generative ASR models (Qwen3-ASR / Confucius4-R2T2) can copy their system
+    prompt verbatim during silence or hesitation pauses. This guard removes:
+      1) Any explicit ``热词参考：`` / ``常用词参考：`` label followed by prompt
+         terms (or a streaming partial prefix at the tail).
+      2) Any contiguous list run of >= 3 prompt terms appearing in near-exact
+         prompt order (``1 <= next_idx - prev_idx <= 2``) separated solely by
+         list delimiters (``、``, ``,``, ``，``, spaces), plus an optional
+         truncated trailing prefix of the next prompt term.
+
+    Normal user speech mentioning the same terms in prose (or even saying the
+    phrase "热词参考" without a colon + hotword list) is preserved untouched.
+    """
+    if not text:
+        return text
+    ordered = _extract_prompt_terms(system_prompt, prompt_terms)
+    if not ordered:
+        return text
+    ordered_lower = [t.lower() for t in ordered]
+    text_lower = text.lower()
+    n = len(text)
+    num_terms = len(ordered)
+
+    def _match_term_at(pos: int, idx: int) -> int:
+        tl = ordered_lower[idx]
+        end = pos + len(tl)
+        if end <= n and text_lower[pos:end] == tl:
+            return end
+        return -1
+
+    def _consume_prompt_run(start_pos: int, first_idx: int) -> tuple[int, int, int]:
+        """Extend forward from (start_pos, first_idx); returns (end_pos, count, last_idx)."""
+        pos = _match_term_at(start_pos, first_idx)
+        if pos < 0:
+            return start_pos, 0, first_idx
+        count = 1
+        last_idx = first_idx
+        while pos < n:
+            m_sep = _PROMPT_LIST_SEP_RE.match(text, pos)
+            if m_sep is None:
+                break
+            after_sep = m_sep.end()
+            matched_next = False
+            for step in (1, 2):
+                nxt = last_idx + step
+                if nxt >= num_terms:
+                    break
+                nxt_end = _match_term_at(after_sep, nxt)
+                if nxt_end > 0:
+                    pos = nxt_end
+                    last_idx = nxt
+                    count += 1
+                    matched_next = True
+                    break
+            if matched_next:
+                continue
+            # Handle mid-stream truncated tail of the immediate next prompt term
+            # (e.g. "...文森、施" when the next term is "施宇森").
+            if count >= 2 and last_idx + 1 < num_terms:
+                nxt_tl = ordered_lower[last_idx + 1]
+                tail = text_lower[after_sep:]
+                if tail and len(tail) < len(nxt_tl) and nxt_tl.startswith(tail):
+                    pos = n
+                else:
+                    for pref_len in range(min(len(nxt_tl) - 1, n - after_sep), 0, -1):
+                        if text_lower[after_sep : after_sep + pref_len] == nxt_tl[:pref_len]:
+                            pos = after_sep + pref_len
+                            break
+            break
+        return pos, count, last_idx
+
+    spans_to_remove: list[tuple[int, int]] = []
+
+    # Pass 1: explicit "热词参考：" / "常用词参考：" echo (even if only 1 term or streaming tail)
+    for m_label in _PROMPT_LABEL_RE.finditer(text):
+        l_start, after_label = m_label.start(), m_label.end()
+        best_end = -1
+        for idx in range(min(num_terms, 4)):
+            end_pos, cnt, _ = _consume_prompt_run(after_label, idx)
+            if cnt >= 1:
+                best_end = end_pos
+                break
+        if best_end < 0 and after_label <= n:
+            tail = text_lower[after_label:]
+            if not tail or any(ordered_lower[i].startswith(tail) for i in range(min(num_terms, 3))):
+                best_end = n
+        if best_end > l_start:
+            spans_to_remove.append((l_start, best_end))
+
+    # Pass 2: bare ordered list echo (>= 3 consecutive prompt terms in prompt order)
+    if num_terms >= 3:
+        pos = 0
+        while pos < n:
+            if any(s <= pos < e for s, e in spans_to_remove):
+                pos += 1
+                continue
+            found_span: tuple[int, int] | None = None
+            for idx in range(num_terms - 2):
+                tl = ordered_lower[idx]
+                if text_lower.startswith(tl, pos):
+                    end_pos, cnt, _ = _consume_prompt_run(pos, idx)
+                    if cnt >= 3:
+                        span_start = pos
+                        prefix_slice = text[max(0, pos - 12) : pos]
+                        m_prev = _PROMPT_LABEL_RE.search(prefix_slice)
+                        if m_prev is not None and m_prev.end() == len(prefix_slice):
+                            span_start = max(0, pos - 12) + m_prev.start()
+                        found_span = (span_start, end_pos)
+                        break
+            if found_span is not None:
+                spans_to_remove.append(found_span)
+                pos = found_span[1]
+            else:
+                pos += 1
+
+    if not spans_to_remove:
+        return text
+
+    spans_to_remove.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans_to_remove:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    out_parts: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        out_parts.append(text[cursor:s])
+        cursor = e
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
+
+
 def compose_system_prompt(
     base_context: str,
     hotwords: list[str],
@@ -171,35 +333,36 @@ def compose_system_prompt(
 ) -> str:
     """Build the ``system_prompt`` header value within the server budget.
 
-    Hotwords are kept whole; when the budget is tight the free-form base
-    context is shortened first (never a blind ``[:80]`` cut), and only then
-    are trailing hotwords dropped.
+    Uses bare comma-separated terms (no Chinese ``热词参考:`` header) so
+    Confucius4-R2T2 does not mistake the prompt for transcript prose and echo it
+    verbatim during hesitation pauses. Hotwords are kept whole; when the budget
+    is tight the free-form base context is shortened first, and only then are
+    trailing hotwords dropped.
     """
     composer = ASRContextComposer(base_context, max_hotwords=max_hotwords)
     normalized = composer.normalize_hotwords(hotwords)
-    hotword_line = "、".join(normalized)
+    hotword_line = ", ".join(normalized)
     base = composer.base_context
     if hotword_line:
-        full = f"{base}\n热词参考: {hotword_line}" if base else f"热词参考: {hotword_line}"
+        full = f"{base}\n{hotword_line}" if base else hotword_line
     else:
         full = base
     if len(full) <= max_chars:
         return full
     if hotword_line:
-        hotword_part = f"热词参考: {hotword_line}"
-        room = max_chars - len(hotword_part) - 1
+        room = max_chars - len(hotword_line) - 1
         if room > 0:
-            return f"{base[:room]}\n{hotword_part}"
+            return f"{base[:room]}\n{hotword_line}"
         # Even hotwords alone exceed the budget: keep as many leading terms as fit.
         kept: list[str] = []
-        used = len("热词参考: ")
+        used = 0
         for term in normalized:
-            extra = len(term) + (1 if kept else 0)
+            extra = len(term) + (2 if kept else 0)
             if used + extra > max_chars:
                 break
             kept.append(term)
             used += extra
-        return "热词参考: " + "、".join(kept) if kept else ""
+        return ", ".join(kept) if kept else ""
     return base[:max_chars]
 
 
@@ -336,6 +499,7 @@ class ConfuciusRealtimeSession:
         timeout_s: float,
         use_vad: bool,
         ws_module: Any | None = None,
+        prompt_hotwords: Sequence[str] = (),
     ) -> None:
         if ws_module is None:
             try:
@@ -349,6 +513,7 @@ class ConfuciusRealtimeSession:
         self._api_key = api_key
         self._language = language
         self._system_prompt = system_prompt
+        self._prompt_terms = _extract_prompt_terms(system_prompt, prompt_hotwords)
         self._timeout_s = max(1.0, float(timeout_s))
         self._use_vad = use_vad
 
@@ -704,7 +869,7 @@ class ConfuciusRealtimeSession:
         self._admit_pcm(pcm, block=block, timeout_s=timeout_s)
         with self._lock:
             text = "".join(self._transcript_parts)
-        return {"text": text}
+        return {"text": strip_prompt_echo(text, self._prompt_terms, system_prompt=self._system_prompt)}
 
     def push_pcm16(self, pcm: bytes, *, block: bool = False, timeout_s: float | None = None) -> dict[str, str]:
         """Enqueue wire-ready PCM16 bytes (used by file transcription).
@@ -718,7 +883,7 @@ class ConfuciusRealtimeSession:
         self._admit_pcm(pcm, block=block, timeout_s=timeout_s)
         with self._lock:
             text = "".join(self._transcript_parts)
-        return {"text": text}
+        return {"text": strip_prompt_echo(text, self._prompt_terms, system_prompt=self._system_prompt)}
 
     def _admit_pcm(self, pcm: bytes, *, block: bool, timeout_s: float | None) -> None:
         with self._admission_lock:
@@ -798,6 +963,7 @@ class ConfuciusRealtimeSession:
                 close_code = self._close_code
                 text = "".join(self._transcript_parts)
                 segments = self._segments
+            text = strip_prompt_echo(text, self._prompt_terms, system_prompt=self._system_prompt)
             if not final_received:
                 raise ConfuciusProtocolError(
                     "confucius-asr stream ended without the final post-EOS reset "
@@ -968,6 +1134,7 @@ class ConfuciusASRProvider(ASRProvider):
             timeout_s=self.timeout_s,
             use_vad=self.use_vad,
             ws_module=self._ws_module,
+            prompt_hotwords=hotwords,
         )
         session.start(cancel_event=cancel_event)
         return session

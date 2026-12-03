@@ -121,6 +121,39 @@ class TestComposeSystemPrompt:
         for word in hotwords:
             assert word in prompt
 
+    def test_prompt_omits_chinese_label_to_prevent_echo(self):
+        prompt = compose_system_prompt("", ["Alpha", "Beta", "Gamma"])
+        assert "热词参考" not in prompt
+        assert prompt == "Alpha, Beta, Gamma"
+
+
+class TestStripPromptEcho:
+    def test_strips_labeled_echo_including_truncated_tail(self):
+        from recordian.providers.confucius_asr import strip_prompt_echo
+
+        hotwords = ["Recordian", "万有戏", "Orca", "本体论", "北冥引擎", "文森", "施宇森"]
+        leaked = "哎，啊。热词参考：Recordian、万有戏、Orca、本体论、北冥引擎、文森、施你干嘛？"
+        assert strip_prompt_echo(leaked, hotwords) == "哎，啊。你干嘛？"
+
+    def test_strips_bare_comma_ordered_echo(self):
+        from recordian.providers.confucius_asr import strip_prompt_echo
+
+        hotwords = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+        leaked = "我想一下。Alpha, Beta, Gamma, Delta，继续说"
+        cleaned = strip_prompt_echo(leaked, hotwords)
+        assert "Alpha, Beta, Gamma" not in cleaned
+        assert "我想一下。" in cleaned
+        assert "继续说" in cleaned
+
+    def test_preserves_normal_speech_mentioning_hotwords_and_label_phrase(self):
+        from recordian.providers.confucius_asr import strip_prompt_echo
+
+        hotwords = ["Recordian", "万有戏", "Orca", "本体论", "北冥引擎"]
+        normal_1 = "那我现在试一下，我这北冥引擎和万有戏还有Orca都挺准的"
+        normal_2 = "你干嘛把这热词参考都打出来了？"
+        assert strip_prompt_echo(normal_1, hotwords) == normal_1
+        assert strip_prompt_echo(normal_2, hotwords) == normal_2
+
 
 class TestPcmConversion:
     """f32le -> PCM16 is standard-library only; numpy appears only in tests."""
@@ -611,7 +644,8 @@ class TestCommittedPrefixNotReplayed:
         prompt = header["system_prompt"]
         assert len(prompt) <= MAX_SYSTEM_PROMPT_CHARS
         assert prompt.startswith("会")
-        assert "热词参考: 甲" in prompt
+        assert prompt.endswith("\n甲")
+        assert "热词参考" not in prompt
         assert "错" not in prompt
 
 
