@@ -889,13 +889,24 @@ class ConfuciusRealtimeSession:
         with self._admission_lock:
             with self._lock:
                 finished = self._finished
+                close_code = self._close_code
             if finished:
                 raise RuntimeError("confucius-asr session already finished")
             self._check_error()
+            if close_code is not None:
+                raise ConfuciusProtocolError(
+                    f"confucius-asr server closed stream with code {close_code} before EOS"
+                )
             if pcm:
                 self._enqueue(pcm, block=block, timeout=timeout_s)
                 self.audio_accepted = True
             self._check_error()
+            with self._lock:
+                post_close_code = self._close_code
+            if post_close_code is not None:
+                raise ConfuciusProtocolError(
+                    f"confucius-asr server closed stream with code {post_close_code} before EOS"
+                )
 
     def finish(self) -> ASRResult:
         """Send EOS and wait for the final message plus a clean CLOSE (1000).
@@ -941,6 +952,18 @@ class ConfuciusRealtimeSession:
             ws = self._ws
             if ws is None:
                 raise ConfuciusProtocolError("confucius-asr connection lost before EOS")
+            with self._lock:
+                early_close_code = self._close_code
+            if early_close_code is not None:
+                if early_close_code != _CLOSE_NORMAL:
+                    raise ConfuciusProtocolError(
+                        f"confucius-asr server closed with code {early_close_code}, "
+                        f"expected {_CLOSE_NORMAL} (normal close)"
+                    )
+                raise ConfuciusProtocolError(
+                    "confucius-asr stream ended without the final post-EOS reset "
+                    "as the last data frame before close (missing EOF)"
+                )
             # Arm BEFORE the write: on a fast server the final reset and the
             # CLOSE frame can be received (on the receiver thread) while
             # send() is still returning. Arming after the write would

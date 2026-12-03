@@ -755,6 +755,17 @@ def _start_realtime_asr_worker(
                         session.cancel()
                     except Exception:  # noqa: BLE001
                         pass
+                if worker.composition_refused and not stale:
+                    worker.outcome = "suppressed"
+                    worker.final_text = ""
+                    if worker.commit_info is None:
+                        worker.commit_info = {
+                            "backend": "fcitx",
+                            "committed": False,
+                            "detail": "realtime_composition_refused",
+                            "outcome": "suppressed",
+                        }
+                    return
                 reason = "realtime_session_stale" if stale else "realtime_cancelled"
                 outcome = "stale" if stale else "cancelled"
                 worker.outcome = outcome

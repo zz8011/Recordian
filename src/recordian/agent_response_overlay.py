@@ -53,6 +53,8 @@ class AgentResponseOverlay:
         self.task_id = ""
         self.current_status = ""
         self.dismissed_id = ""
+        self._dismissed_ids: dict[str, None] = {}
+        self._user_moved = False
         self.last_body = ""
         self.hide_job: str | None = None
         self._drag_origin: tuple[int, int, int, int] | None = None
@@ -219,6 +221,14 @@ class AgentResponseOverlay:
 
     def _dismiss(self, event=None) -> None:  # noqa: ANN001
         self.dismissed_id = self.task_id
+        if self.task_id:
+            dismissed_ids = getattr(self, "_dismissed_ids", None)
+            if dismissed_ids is None:
+                dismissed_ids = {}
+                self._dismissed_ids = dismissed_ids
+            dismissed_ids[self.task_id] = None
+            while len(dismissed_ids) > 256:
+                dismissed_ids.pop(next(iter(dismissed_ids)))
         self.hide()
 
     def _begin_drag(self, event) -> None:  # noqa: ANN001
@@ -230,6 +240,7 @@ class AgentResponseOverlay:
             return
         px, py, wx, wy = self._drag_origin
         x, y = wx + event.x_root - px, wy + event.y_root - py
+        self._user_moved = True
         self.window.geometry(f"{x:+d}{y:+d}")
 
     def _begin_resize(self, event) -> None:  # noqa: ANN001
@@ -262,14 +273,16 @@ class AgentResponseOverlay:
         ident = str(task.get("id", ""))
         if not ident:
             return
+        dismissed_ids = getattr(self, "_dismissed_ids", None)
+        if ident == self.dismissed_id or (dismissed_ids is not None and ident in dismissed_ids):
+            return
         if ident != self.task_id:
             self.task_id = ident
             self.dismissed_id = ""
             self.last_body = ""
-            self._place()
+            if not getattr(self, "_user_moved", False):
+                self._place()
         self.current_status = str(task.get("status", ""))
-        if ident == self.dismissed_id:
-            return
         self._cancel_hide()
         title, body, color = card_content(task, agent_name)
         self.heading.configure(text=title, foreground=color)
@@ -290,7 +303,8 @@ class AgentResponseOverlay:
             # Tk drops the alpha value set while withdrawn on XWayland.
             self.window.attributes("-alpha", 0.92)
             self.window.attributes("-topmost", True)
-            self.root.after(100, self._place_with_compositor)
+            if not getattr(self, "_user_moved", False):
+                self.root.after(100, self._place_with_compositor)
         if self.current_status in FINISHED:
             self._extend_hide()
 

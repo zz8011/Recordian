@@ -475,14 +475,22 @@ class TrayApp:
             else:
                 # 这个事件只由 BackendManager.stop() 发出，即用户/托盘主动停止
                 self._log_runtime("backend_stopped (explicit)")
-            self.state.backend_running = alive
-            self.state.status = "idle" if alive else "stopped"
-            self.state.detail = "Ready" if alive else "Stopped"
+            if alive:
+                # Superseded stop/exit event from an older backend generation
+                # drained AFTER restart() already spawned the replacement proc.
+                # Keep the new backend's status (starting/warming/idle/recording)
+                # and overlay intact instead of falsely overwriting with Ready/Stopped.
+                self.state.backend_running = True
+                self._update_tray_menu()
+                return
+            self.state.backend_running = False
+            self.state.status = "stopped"
+            self.state.detail = "Stopped"
             detail = "Stopped"
             self.overlay.set_state("idle", detail)
             self._schedule_off_cue_from_overlay("idle", detail)
             agent_overlay = getattr(self, "agent_overlay", None)
-            if not alive and agent_overlay is not None and agent_overlay.current_status == "running":
+            if agent_overlay is not None and agent_overlay.current_status == "running":
                 agent_overlay.show_task(
                     {
                         "id": agent_overlay.task_id,
@@ -491,7 +499,7 @@ class TrayApp:
                     },
                     "Agent",
                 )
-            if et == "backend_exited" and not intentional and not alive:
+            if et == "backend_exited" and not intentional:
                 self._schedule_backend_restart(f"exit_code={code}")
         elif et == "log":
             msg = str(event.get("message", "")).strip()

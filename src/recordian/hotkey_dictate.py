@@ -237,25 +237,33 @@ def _main_impl() -> None:
     agent_hub = None
     agent_panel = None
 
-    def _emit(payload: dict[str, object]) -> None:
+    def _emit(payload: dict[str, object], *, update_status: bool = True) -> None:
         if agent_hub is not None:
             agent_hub.observe(payload)
-        event_status = {
-            "recording_started": "recording",
-            "processing_started": "transcribing",
-            "ready": "idle",
-            "result": "idle",
-            "error": "idle",
-            "stopped": "stopped",
-        }.get(str(payload.get("event", "")))
-        if event_status is not None:
-            desktop_status["value"] = event_status
+        if update_status:
+            event_status = {
+                "recording_started": "recording",
+                "processing_started": "transcribing",
+                "ready": "idle",
+                "result": "idle",
+                "error": "idle",
+                "stopped": "stopped",
+            }.get(str(payload.get("event", "")))
+            if event_status is not None:
+                desktop_status["value"] = event_status
         _print_json(payload)
         try:
             _notify(payload)
         except Exception:
             # Notification failure should not break dictation flow.
             pass
+
+    def _emit_secondary_error(message: str) -> None:
+        # Secondary start errors (e.g. pressing F10 Agent key or VoiceWake
+        # while an ordinary PTT/Toggle capture is already active) must NOT
+        # clobber desktop_status back to "idle" or strip active stop ownership.
+        active = desktop_status["value"] in {"recording", "transcribing"}
+        _emit({"event": "error", "error": message}, update_status=not active)
 
     agents_path = Path(args.config_path).expanduser().parent / "agents.json"
     if agents_path.exists() and args.trigger_mode in {"ptt", "toggle"}:
@@ -370,12 +378,12 @@ def _main_impl() -> None:
             agent_pressed["active"] = True
             agent_pressed["started"] = False
             if agent_hub is None or session["awaiting_handoff"]:
-                _emit({"event": "error", "error": "Agent 语音入口暂不可用"})
+                _emit_secondary_error("Agent 语音入口暂不可用")
                 return False
             try:
                 agent_pressed["started"] = bool(start_recording("agent_hotkey"))
             except Exception as exc:  # noqa: BLE001
-                _emit({"event": "error", "error": f"Agent 录音启动失败: {exc}"})
+                _emit_secondary_error(f"Agent 录音启动失败: {exc}")
             return agent_pressed["started"]
 
         def _agent_release() -> None:
@@ -413,7 +421,7 @@ def _main_impl() -> None:
                         return
                     start_recording("voice_wake")
                 except Exception as exc:  # noqa: BLE001
-                    _emit({"event": "error", "error": f"voice_wake_start_failed: {exc}"})
+                    _emit_secondary_error(f"voice_wake_start_failed: {exc}")
 
             voice_wake_service = VoiceWakeService(
                 model=model_cfg,
@@ -466,7 +474,7 @@ def _main_impl() -> None:
                             toggle_recording["active"] = _start_if_ready()
                         except Exception as exc:  # noqa: BLE001
                             toggle_recording["active"] = False
-                            _emit({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
+                            _emit_secondary_error(f"{type(exc).__name__}: {exc}")
                     return True
 
                 # PTT: only when toggle is not active. Latch even during the
@@ -478,7 +486,7 @@ def _main_impl() -> None:
                         try:
                             trigger_pressed["started"] = bool(start_recording())
                         except Exception as exc:  # noqa: BLE001
-                            _emit({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
+                            _emit_secondary_error(f"{type(exc).__name__}: {exc}")
                 return True
 
             def _on_release(key: object):
@@ -528,7 +536,7 @@ def _main_impl() -> None:
                             recording["active"] = _start_if_ready()
                         except Exception as exc:  # noqa: BLE001
                             recording["active"] = False
-                            _emit({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
+                            _emit_secondary_error(f"{type(exc).__name__}: {exc}")
                     elif not stop_is_dedicated:
                         recording["active"] = False
                         _request_stop_recording()

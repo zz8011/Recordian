@@ -672,9 +672,11 @@ class AgentHub:
         with self.lock:
             event = payload.get("event")
             if event in {"realtime_asr_partial", "stream_partial"}:
-                self.preview = str(payload.get("text", ""))[-MAX_TEXT:]
+                if self.capture is not None:
+                    self.preview = str(payload.get("text", ""))[-MAX_TEXT:]
             elif event in {"recording_started", "processing_started"}:
-                self.phase = "recording" if event == "recording_started" else "transcribing"
+                if self.capture is not None:
+                    self.phase = "recording" if event == "recording_started" else "transcribing"
             elif event == "error":
                 self.notice = str(payload.get("error", ""))[:2000]
 

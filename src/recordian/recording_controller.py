@@ -382,17 +382,7 @@ def build_ptt_hotkey_handlers(
                     }
                 )
 
-    state_lock = threading.RLock()
-    state: dict[str, object] = {
-        "last_trigger": 0.0,
-        "process": None,
-        "temp_dir": None,
-        "audio_path": None,
-        "record_started_at": None,
-        "target_window_id": None,
-        "level_stop": None,  # threading.Event to stop audio level sampling
-        "processing_thread": None,
-        "recording_state": RecordingState.IDLE,
+    _IDLE_VOICE_STATE: dict[str, object] = {
         "record_source": "hotkey",
         "voice_session_active": False,
         "voice_last_speech_ts": 0.0,
@@ -407,6 +397,21 @@ def build_ptt_hotkey_handlers(
         "voice_owner_active": True,
         "voice_owner_seen": False,
         "voice_owner_last_score": -1.0,
+    }
+
+    state_lock = threading.RLock()
+    state: dict[str, object] = {
+        "last_trigger": 0.0,
+        "process": None,
+        "temp_dir": None,
+        "audio_path": None,
+        "record_started_at": None,
+        "target_window_id": None,
+        "level_stop": None,  # threading.Event to stop audio level sampling
+        "processing_thread": None,
+        "recording_state": RecordingState.IDLE,
+        "agent_capture": None,
+        **_IDLE_VOICE_STATE,
         "duration_limit_timer": None,
     }
 
@@ -435,30 +440,51 @@ def build_ptt_hotkey_handlers(
             except Exception:  # noqa: BLE001
                 pass
 
+    def _safe_cleanup_temp_dir(temp_dir_obj: object) -> None:
+        cleanup = getattr(temp_dir_obj, "cleanup", None)
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _cancel_realtime_worker(worker: object) -> None:
+        if worker is None:
+            return
+        cancel_event = getattr(worker, "cancel_event", None)
+        if cancel_event is not None:
+            try:
+                cancel_event.set()
+            except Exception:  # noqa: BLE001
+                pass
+        cancel_session = getattr(worker, "cancel_session", None)
+        if callable(cancel_session):
+            try:
+                cancel_session()
+            except Exception:  # noqa: BLE001
+                pass
+        leftover_session = getattr(worker, "composition_session", None)
+        cancel_leftover = getattr(leftover_session, "cancel", None)
+        if callable(cancel_leftover):
+            try:
+                cancel_leftover()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _transition_to_idle() -> None:
         _cancel_duration_limit_timer()
         _update_state(
             {
                 "process": None,
+                "output_mute": None,
                 "temp_dir": None,
                 "audio_path": None,
                 "record_started_at": None,
                 "level_stop": None,
+                "realtime_asr_worker": None,
+                "agent_capture": None,
                 "recording_state": RecordingState.IDLE,
-                "record_source": "hotkey",
-                "voice_session_active": False,
-                "voice_last_speech_ts": 0.0,
-                "voice_started_ts": 0.0,
-                "voice_speech_detected": False,
-                "voice_auto_stopping": False,
-                "voice_semantic_enabled": False,
-                "voice_semantic_has_text": False,
-                "voice_semantic_last_text_ts": 0.0,
-                "voice_semantic_last_text": "",
-                "voice_owner_filter_enabled": False,
-                "voice_owner_active": True,
-                "voice_owner_seen": False,
-                "voice_owner_last_score": -1.0,
+                **_IDLE_VOICE_STATE,
             }
         )
 
@@ -495,12 +521,16 @@ def build_ptt_hotkey_handlers(
                 return
         _stop_recording(expected_handle=record_handle, limit_s=limit_s)
 
-    def _restore_output(lease) -> None:
+    def _restore_output(lease, *, emit_error: bool = True) -> str | None:
         if lease is not None:
             try:
                 lease.end()
             except Exception as exc:
-                on_error({"event": "error", "error": f"音箱恢复失败，将在服务退出时重试：{exc}"})
+                err_msg = f"音箱恢复失败，将在服务退出时重试：{exc}"
+                if emit_error:
+                    on_error({"event": "error", "error": err_msg})
+                return err_msg
+        return None
 
     def _start_recording(trigger_source: str = "hotkey") -> bool:
         nonlocal committer
@@ -519,6 +549,7 @@ def build_ptt_hotkey_handlers(
         realtime_worker: _RealtimeASRWorkerHandle | None = None
         output_mute = None
         agent_capture = None
+        published = False
         try:
             from .wayland_desktop import select_desktop_committer
 
@@ -559,37 +590,39 @@ def build_ptt_hotkey_handlers(
                 duration_s=None,
                 enable_monitor=True,
             )
-            _update_state(
-                {
-                    "process": record_handle,
-                    "output_mute": output_mute,
-                    "temp_dir": temp_dir,
-                    "audio_path": audio_path,
-                    "record_started_at": time.perf_counter(),
-                    "record_source": trigger_source,
-                    "voice_session_active": trigger_source == "voice_wake",
-                    "voice_last_speech_ts": time.monotonic(),
-                    "voice_started_ts": time.monotonic(),
-                    "voice_speech_detected": False,
-                    "voice_auto_stopping": False,
-                    "voice_semantic_enabled": trigger_source == "voice_wake"
-                    and bool(getattr(args, "wake_use_semantic_gate", False)),
-                    "voice_semantic_has_text": False,
-                    "voice_semantic_last_text_ts": 0.0,
-                    "voice_semantic_last_text": "",
-                    "voice_owner_filter_enabled": trigger_source == "voice_wake"
-                    and bool(getattr(args, "wake_owner_verify", False)),
-                    # Optimistically allow the first speech frames after wake trigger.
-                    # Owner verification can still deactivate the session once there
-                    # is enough audio to make a real decision.
-                    "voice_owner_active": True,
-                    "voice_owner_seen": False,
-                    "voice_owner_last_score": -1.0,
-                    "realtime_asr_worker": None,
-                    "agent_capture": agent_capture,
-                    "capture_args": capture_args,
-                }
-            )
+            with state_lock:
+                state.update(
+                    {
+                        "process": record_handle,
+                        "output_mute": output_mute,
+                        "temp_dir": temp_dir,
+                        "audio_path": audio_path,
+                        "record_started_at": time.perf_counter(),
+                        "record_source": trigger_source,
+                        "voice_session_active": trigger_source == "voice_wake",
+                        "voice_last_speech_ts": time.monotonic(),
+                        "voice_started_ts": time.monotonic(),
+                        "voice_speech_detected": False,
+                        "voice_auto_stopping": False,
+                        "voice_semantic_enabled": trigger_source == "voice_wake"
+                        and bool(getattr(args, "wake_use_semantic_gate", False)),
+                        "voice_semantic_has_text": False,
+                        "voice_semantic_last_text_ts": 0.0,
+                        "voice_semantic_last_text": "",
+                        "voice_owner_filter_enabled": trigger_source == "voice_wake"
+                        and bool(getattr(args, "wake_owner_verify", False)),
+                        # Optimistically allow the first speech frames after wake trigger.
+                        # Owner verification can still deactivate the session once there
+                        # is enough audio to make a real decision.
+                        "voice_owner_active": True,
+                        "voice_owner_seen": False,
+                        "voice_owner_last_score": -1.0,
+                        "realtime_asr_worker": None,
+                        "agent_capture": agent_capture,
+                        "capture_args": capture_args,
+                    }
+                )
+                published = True
             on_state({"event": "recording_started", "record_backend": recorder_backend, "audio_path": str(audio_path)})
 
             # Start audio level sampling thread
@@ -721,14 +754,7 @@ def build_ptt_hotkey_handlers(
             abort_timer: object = None
             claimed = False
             with state_lock:
-                if (record_handle is not None and state.get("process") is record_handle) or (
-                    # Recorder never created (start_record_process raised):
-                    # nothing was ever published, the outer lock is still ours
-                    # and no stop could have consumed anything.
-                    record_handle is None
-                    and state.get("process") is None
-                    and state.get("recording_state") == RecordingState.RECORDING
-                ):
+                if (published and state.get("process") is record_handle) or (not published):
                     claimed = True
                     abort_temp_dir = cast(TemporaryDirectory[str] | None, state.get("temp_dir")) or temp_dir
                     abort_level_stop = state.get("level_stop")
@@ -743,62 +769,42 @@ def build_ptt_hotkey_handlers(
                             "level_stop": None,
                             "duration_limit_timer": None,
                             "realtime_asr_worker": None,
+                            "agent_capture": None,
                             "recording_state": RecordingState.IDLE,
-                            "record_source": "hotkey",
-                            "voice_session_active": False,
-                            "voice_last_speech_ts": 0.0,
-                            "voice_started_ts": 0.0,
-                            "voice_speech_detected": False,
-                            "voice_auto_stopping": False,
-                            "voice_semantic_enabled": False,
-                            "voice_semantic_has_text": False,
-                            "voice_semantic_last_text_ts": 0.0,
-                            "voice_semantic_last_text": "",
-                            "voice_owner_filter_enabled": False,
-                            "voice_owner_active": True,
-                            "voice_owner_seen": False,
-                            "voice_owner_last_score": -1.0,
+                            **_IDLE_VOICE_STATE,
                         }
                     )
             if claimed:
                 # All blocking work happens here, outside state_lock, on THIS
-                # start's snapshots only.
-                abort_timer_cancel = getattr(abort_timer, "cancel", None)
-                if callable(abort_timer_cancel):
-                    try:
-                        abort_timer_cancel()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if isinstance(abort_level_stop, threading.Event):
-                    abort_level_stop.set()
-                if realtime_worker is not None:
-                    # Registered moments ago but this start is failing:
-                    # cancel it so it stops writing and never commits.
-                    worker_cancel_event = getattr(realtime_worker, "cancel_event", None)
-                    if worker_cancel_event is not None:
-                        worker_cancel_event.set()
-                    worker_cancel_session = getattr(realtime_worker, "cancel_session", None)
-                    if callable(worker_cancel_session):
+                # start's snapshots only. Every cleanup step is guarded so
+                # lock.release() and agent_hub.end_capture() ALWAYS run.
+                unmute_error: str | None = None
+                try:
+                    abort_timer_cancel = getattr(abort_timer, "cancel", None)
+                    if callable(abort_timer_cancel):
                         try:
-                            worker_cancel_session()
+                            abort_timer_cancel()
                         except Exception:  # noqa: BLE001
                             pass
-                if record_handle is not None:
-                    # Do not leave our own recorder running on init failure.
+                    if isinstance(abort_level_stop, threading.Event):
+                        abort_level_stop.set()
+                    _cancel_realtime_worker(realtime_worker)
+                    if record_handle is not None:
+                        # Do not leave our own recorder running on init failure.
+                        try:
+                            stop_record_process(record_handle, recorder_backend=recorder_backend)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    unmute_error = _restore_output(output_mute, emit_error=False)
+                    _safe_cleanup_temp_dir(abort_temp_dir)
+                finally:
                     try:
-                        stop_record_process(record_handle, recorder_backend=recorder_backend)
-                    except Exception:  # noqa: BLE001
-                        pass
-                _restore_output(output_mute)
-                if abort_temp_dir is not None:
-                    abort_temp_dir.cleanup()
-                if agent_hub is not None:
-                    agent_hub.end_capture(agent_capture)
-                lock.release()
-            elif record_handle is None:
-                if agent_hub is not None:
-                    agent_hub.end_capture(agent_capture)
-                lock.release()
+                        if agent_hub is not None:
+                            agent_hub.end_capture(agent_capture)
+                    finally:
+                        lock.release()
+                if unmute_error:
+                    on_error({"event": "error", "error": unmute_error})
             raise
 
     def _stop_recording(
@@ -849,16 +855,8 @@ def build_ptt_hotkey_handlers(
                     "level_stop": None,
                     "recording_state": RecordingState.PROCESSING,
                     "output_mute": None,
-                    "voice_session_active": False,
-                    "voice_auto_stopping": False,
-                    "voice_semantic_enabled": False,
-                    "voice_semantic_has_text": False,
-                    "voice_semantic_last_text_ts": 0.0,
-                    "voice_semantic_last_text": "",
-                    "voice_owner_filter_enabled": False,
-                    "voice_owner_active": True,
-                    "voice_owner_seen": False,
-                    "voice_owner_last_score": -1.0,
+                    "agent_capture": None,
+                    **_IDLE_VOICE_STATE,
                     "realtime_asr_worker": None,
                     "duration_limit_timer": None,
                 }
@@ -890,19 +888,30 @@ def build_ptt_hotkey_handlers(
         if isinstance(level_stop, threading.Event):
             level_stop.set()
 
+        unmute_error: str | None = None
         try:
             try:
                 stop_record_process(_process, recorder_backend=recorder_backend)
             finally:
-                _restore_output(output_mute)
+                unmute_error = _restore_output(output_mute, emit_error=False)
         except Exception as exc:  # noqa: BLE001
-            _temp_dir.cleanup()
-            _transition_to_idle()
-            if agent_hub is not None:
-                agent_hub.end_capture(agent_capture)
-            lock.release()
+            try:
+                _cancel_realtime_worker(realtime_asr_worker)
+                _safe_cleanup_temp_dir(_temp_dir)
+                _transition_to_idle()
+            finally:
+                try:
+                    if agent_hub is not None:
+                        agent_hub.end_capture(agent_capture)
+                finally:
+                    lock.release()
+            if unmute_error:
+                on_error({"event": "error", "error": unmute_error})
             on_error({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
             return False
+
+        if unmute_error:
+            on_state({"event": "log", "message": f"output_unmute_failed: {unmute_error}"})
 
         record_latency_ms = (time.perf_counter() - _started) * 1000
         audio_path = Path(_audio_path)
@@ -916,6 +925,11 @@ def build_ptt_hotkey_handlers(
         )
 
         def _worker() -> None:
+            deferred_results: list[dict[str, object]] = []
+            deferred_errors: list[dict[str, object]] = []
+            if unmute_error:
+                deferred_errors.append({"event": "error", "error": unmute_error})
+            completed = False
             try:
 
                 def _deliver_result(payload):
@@ -925,7 +939,10 @@ def build_ptt_hotkey_handlers(
                             payload,
                             failed=bool(getattr(realtime_asr_worker, "error", "")),
                         )
-                    on_result(payload)
+                    deferred_results.append(payload)
+
+                def _defer_error(payload):
+                    deferred_errors.append(payload)
 
                 realtime_final_text = ""
                 realtime_detected_language = ""
@@ -1082,7 +1099,7 @@ def build_ptt_hotkey_handlers(
                         prefetched_semif_applied=realtime_semif_applied,
                         on_state=on_state,
                         on_result=_deliver_result,
-                        on_error=on_error,
+                        on_error=_defer_error,
                     )
                 )
                 if realtime_segments_committed > 0 and realtime_outcome not in {"committed", "released_for_refine"}:
@@ -1091,20 +1108,17 @@ def build_ptt_hotkey_handlers(
                     # preserved prefix (never a fallback re-commit), and this
                     # error keeps the failure visible to the user instead of
                     # masquerading as a clean commit.
-                    try:
-                        on_error(
-                            {
-                                "event": "error",
-                                "error": (
-                                    "continuous_partial_failure: "
-                                    f"segments_committed={realtime_segments_committed} "
-                                    f"outcome={realtime_outcome or 'uncertain'} — "
-                                    "已提交前缀保留，剩余内容未写入"
-                                ),
-                            }
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
+                    deferred_errors.append(
+                        {
+                            "event": "error",
+                            "error": (
+                                "continuous_partial_failure: "
+                                f"segments_committed={realtime_segments_committed} "
+                                f"outcome={realtime_outcome or 'uncertain'} — "
+                                "已提交前缀保留，剩余内容未写入"
+                            ),
+                        }
+                    )
                 leftover_session = getattr(realtime_asr_worker, "composition_session", None)
                 cancel_leftover = getattr(leftover_session, "cancel", None)
                 if callable(cancel_leftover):
@@ -1115,17 +1129,49 @@ def build_ptt_hotkey_handlers(
                         cancel_leftover()
                     except Exception:  # noqa: BLE001
                         pass
+                completed = True
             finally:
-                _temp_dir.cleanup()
-                _set_state("processing_thread", None)
                 _set_state("recording_state", RecordingState.IDLE)
-                if agent_hub is not None:
-                    agent_hub.end_capture(agent_capture)
-                lock.release()
+                _set_state("agent_capture", None)
+                if not completed:
+                    _safe_cleanup_temp_dir(_temp_dir)
+                    _set_state("processing_thread", None)
+                try:
+                    if agent_hub is not None:
+                        agent_hub.end_capture(agent_capture)
+                finally:
+                    lock.release()
 
-        processing_thread = threading.Thread(target=_worker, name="recordian-postprocess")
-        _set_state("processing_thread", processing_thread)
-        processing_thread.start()
+            try:
+                for payload in deferred_results:
+                    on_result(payload)
+                for err_payload in deferred_errors:
+                    try:
+                        on_error(err_payload)
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                _safe_cleanup_temp_dir(_temp_dir)
+                _set_state("processing_thread", None)
+
+        try:
+            processing_thread = threading.Thread(target=_worker, name="recordian-postprocess")
+            _set_state("processing_thread", processing_thread)
+            processing_thread.start()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                _cancel_realtime_worker(realtime_asr_worker)
+                _safe_cleanup_temp_dir(_temp_dir)
+                _set_state("processing_thread", None)
+                _transition_to_idle()
+            finally:
+                try:
+                    if agent_hub is not None:
+                        agent_hub.end_capture(agent_capture)
+                finally:
+                    lock.release()
+            on_error({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
+            return False
         return True
 
     def _exit() -> None:

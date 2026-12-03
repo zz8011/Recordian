@@ -76,12 +76,31 @@
 3. 录音控制器 5 处 voice 重置块抽成一个常量 dict（先固定 `record_source` 语义）。
 4. `AgentResponseOverlay.dismissed_ids`、`WaveformRenderer` tick 条件、`BackendManager` 事件 `generation`。
 
-## 七、测试怎么跑
+## 七、测试与 TLA+ 模型检验怎么跑
 
-在 git worktree 里跑测试要用主仓库的 `.venv`，并设 `PYTHONPATH=src` 才会加载当前 worktree 的源码：
+在 git worktree 里跑测试可用 `uv run --frozen --extra dev pytest`（如遇到 `$TMPDIR` 过长触发 `AF_UNIX path too long`，传入 `--basetemp=/tmp/rec-t`）：
 
 ```bash
-PYTHONPATH=src <主仓库>/.venv/bin/python -m pytest tests -q -p no:cacheprovider
+uv run --frozen --extra dev pytest -m "not integration" --basetemp=/tmp/rec-t -q
+```
+
+运行全套 TLA+ 形式化模型检验（依赖 JDK + `tla2tools.jar`，TLC v2.19）：
+
+```bash
+formal/tla/run_tlc.sh --verify       # 穷举验证修复后 5 套状态机模型（0 违规 + 活性证明）
+formal/tla/run_tlc.sh --prove-bugs   # 复现修复前 5 套模型的最短反例轨迹
 ```
 
 需要真机或额外环境的测试：`RECORDIAN_NATIVE_GUI=1`（`test_fcitx_native`）、`RECORDIAN_RUST_GUI=1`（`test_rust_fcitx_runtime`）。
+
+## 八、2026-12-04 TLA+ 形式化验证与已修漏洞
+
+本轮在 `formal/tla/` 建立了 5 套覆盖全仓核心隐式状态机的 TLA+2 形式化模型（支持 `FixEnabled=FALSE` 复现旧实现反例与 `FixEnabled=TRUE` 穷举安全/活性验证），并修复了 TLC 反例验证的全部 13 项状态机漏洞（保留全部对外字符串/JSON 协议与测试钉死标志不变）：
+
+| 模型 | 覆盖模块 | 已修漏洞（TLC 反例验证） | 回归测试 |
+| --- | --- | --- | --- |
+| `RecordingController.tla` | `recording_controller.py`、`hotkey_dictate.py`、`output_mute.py`、`voice_wake.py` | 1) 录音期间次级热键（F10 Agent / VoiceWake / 重复按键）报错不再将 `desktop_status` 覆盖为 `idle`；2) `start_record_process` 后、发布 `state["process"]` 前异常通过 `published` 标志完整回收锁/静音/采集句柄；3) `stop_record_process` 异常取消并清理 `realtime_asr_worker` 及残留 preedit；4) `temp_dir.cleanup()` 抛 `OSError` 不再跳过 `end_capture` 与 `lock.release()`；5) `_worker` 先释放锁与 `agent_capture` 再派发 `on_result`/`on_error`，消除 `desktop_status="idle"` 与 `lock` 持有期的 VoiceWake 竞态；6) `_restore_output` 失败不再于 `processing_started` 前抢发 `error`；7) 统一 `_IDLE_VOICE_STATE` 消除 `record_source` 与 `voice_*` 复位漂移 | `test_tla_state_machine_regressions.py`（4 项） |
+| `RealtimeCommitLifecycle.tla` | `realtime_asr.py`、`continuous_dictation.py`、`postprocess_pipeline.py`、`linux_commit.py` | 1) `CompositionRefusedError` 后触发 `cancel_event` 保持 `worker.outcome == commit_info["outcome"] == "suppressed"`；2) 连续听写 `uncertain` 提交失败遇 `cancel_event` 不再降级为 `cancelled`，保留 `incomplete=True` 与 `recovery_text` | `test_tla_state_machine_regressions.py`（2 项） |
+| `ConfuciusWireProtocol.tla` | `providers/confucius_asr.py`、`server/confucius_streaming_server.py` | 服务端在 EOS 前中途发送 `CLOSE` 帧后，`_admit_pcm` 与 `finish()` 立即以 `ConfuciusProtocolError` 失败，不再静默接收后续音频帧入队 | `test_tla_state_machine_regressions.py`（1 项） |
+| `StreamingCorrection.tla` | `streaming_correction.py`、`particle_correction.py` | `_loop()` 为 `_judge()` 补齐 `try/except/finally`，异常不再杀死后台线程或导致 `_inflight` 永久悬挂与 `finish()` 卡满超时 | `test_tla_state_machine_regressions.py`（1 项） |
+| `TrayBackendAgentUI.tla` | `backend_manager.py`、`tray_app.py`、`agent_entry.py`、`agent_response_overlay.py`、`waveform_renderer.py`、`tray_speaker_wizard.py` | 1) `restart()` 后新进程已存活（`alive=True`）时，迟到的旧 `stopped`/`backend_exited` 不再覆写 `starting`/`recording` 或把 overlay 刷成 `Stopped`；2) `AgentHub.observe` 无活跃 `capture` 时忽略 `recording_started`/`processing_started` 防止 `phase` 悬挂；3) `AgentResponseOverlay` 使用有界 `_dismissed_ids` 与 `_user_moved`，并发任务 B 不再复活已关闭的任务 A 或重置用户拖拽位置；4) `WaveformRenderer` 的 `processing` 主动显示窗口、`hide_deadline` 到期复位 `processing`/`error` 到 `idle`、隐藏窗口停止活跃帧率空转；5) 声纹向导展示真实 `wizard_state["error"]`，取消/下一步时安全丢弃并回收录制线程 | `test_tla_state_machine_regressions.py`（5 项） |

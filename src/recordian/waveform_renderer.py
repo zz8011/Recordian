@@ -16,7 +16,10 @@ def desired_tick_interval_seconds(
     hide_deadline: float | None,
     active_tick_s: float,
     idle_tick_s: float,
+    visible: bool | None = None,
 ) -> float:
+    if visible is False:
+        return idle_tick_s
     if state in {"recording", "processing", "error"}:
         return active_tick_s
     if hide_deadline is not None:
@@ -311,6 +314,7 @@ void main() {
                 hide_deadline=self.hide_deadline,
                 active_tick_s=self.ACTIVE_TICK_S,
                 idle_tick_s=self.IDLE_TICK_S,
+                visible=bool(window.visible),
             )
 
         def update(dt: float) -> None:
@@ -349,6 +353,9 @@ void main() {
                         self.amplitude = 0.0
                         self.base_mode = 0.0
                         self.level_boost = 0.0
+                        if state_changed:
+                            window.set_location(_pos_x, _pos_y)
+                        window.set_visible(True)
                         _set_clickable(False)
                         self.hide_deadline = time.time() + self.PROCESSING_HIDE_DELAY_S
                     elif self.state == "error":
@@ -391,6 +398,8 @@ void main() {
                 window.set_visible(False)
                 _set_clickable(False)
                 self.hide_deadline = None
+                if self.state in {"processing", "error"}:
+                    self.state = "idle"
 
             if window.visible:
                 window.draw(dt)

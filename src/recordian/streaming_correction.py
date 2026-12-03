@@ -910,39 +910,45 @@ class StreamingHotwordCorrector:
                 endpoint = self._endpoint
                 timeout_s = self._timeout_s
                 stale = job.dropped or job.generation != self._generation or job.epoch != self._epoch
-            if stale:
+            result = job.deterministic
+            try:
+                if stale:
+                    emit_judge_event(
+                        logger,
+                        site="streaming_corrector",
+                        outcome="skipped_stale",
+                        timeout_budget_ms=timeout_s * 1000,
+                        text_len=len(job.origin),
+                        correction_applied=False,
+                    )
+                else:
+                    started = time.perf_counter()
+                    result = self._judge(job, session, endpoint, timeout_s)
+                    emit_judge_event(
+                        logger,
+                        site="streaming_corrector",
+                        outcome="corrected" if result != job.deterministic else "no_change",
+                        latency_ms=(time.perf_counter() - started) * 1000,
+                        timeout_budget_ms=timeout_s * 1000,
+                        text_len=len(job.origin),
+                        correction_applied=result != job.deterministic,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("streaming_corrector judge error: %s: %s", type(exc).__name__, exc)
                 result = job.deterministic
-                emit_judge_event(
-                    logger,
-                    site="streaming_corrector",
-                    outcome="skipped_stale",
-                    timeout_budget_ms=timeout_s * 1000,
-                    text_len=len(job.origin),
-                    correction_applied=False,
-                )
-            else:
-                started = time.perf_counter()
-                result = self._judge(job, session, endpoint, timeout_s)
-                emit_judge_event(
-                    logger,
-                    site="streaming_corrector",
-                    outcome="corrected" if result != job.deterministic else "no_change",
-                    latency_ms=(time.perf_counter() - started) * 1000,
-                    timeout_budget_ms=timeout_s * 1000,
-                    text_len=len(job.origin),
-                    correction_applied=result != job.deterministic,
-                )
-            with self._cv:
-                if (
-                    not job.dropped
-                    and job.generation == self._generation
-                    and job.epoch == self._epoch
-                    and job.req_id == self._accepted_id
-                ):
-                    self._store_locked(job.origin, job.context, result)
-                if self._inflight is job:
-                    self._inflight = None
-                self._cv.notify_all()
+            finally:
+                with self._cv:
+                    if (
+                        not job.dropped
+                        and job.generation == self._generation
+                        and job.epoch == self._epoch
+                        and job.req_id == self._accepted_id
+                    ):
+                        self._store_locked(job.origin, job.context, result)
+                    if self._inflight is job:
+                        self._inflight = None
+                    self._proc = None
+                    self._cv.notify_all()
 
     def _judge(
         self,

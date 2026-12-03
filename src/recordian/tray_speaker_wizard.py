@@ -160,6 +160,12 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
                 btn_next.set_label("完成")
                 btn_next.set_sensitive(True)
 
+        def _set_record_handler(callback: object) -> None:
+            handler_id = wizard_state.get("record_handler_id")
+            if handler_id is not None:
+                btn_record.disconnect(handler_id)
+            wizard_state["record_handler_id"] = btn_record.connect("clicked", callback)
+
         def _start_recording(*_args: object) -> None:
             from recordian.recommended_profile import DICTATION_BUSY_STATUSES
 
@@ -177,6 +183,7 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
             chunks: list[object] = []
             wizard_state["stop_event"] = stop_event
             wizard_state["chunks"] = chunks
+            wizard_state["error"] = None
             wizard_state["recording"] = True
 
             def _worker() -> None:
@@ -208,15 +215,9 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
             def _on_record_click(*_args: object) -> None:
                 _stop_recording()
 
-            # Disconnect old handler
-            handler_id = wizard_state.get("record_handler_id")
-            if handler_id is not None:
-                btn_record.disconnect(handler_id)
+            _set_record_handler(_on_record_click)
 
-            # Connect new handler
-            wizard_state["record_handler_id"] = btn_record.connect("clicked", _on_record_click)
-
-        def _stop_recording() -> None:
+        def _stop_recording(*, discard: bool = False) -> None:
             stop_event = wizard_state.get("stop_event")
             if isinstance(stop_event, threading.Event):
                 stop_event.set()
@@ -225,17 +226,25 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
                 thread.join(timeout=3.0)
             wizard_state["recording"] = False
             wizard_state["record_thread"] = None
+            if discard:
+                wizard_state["chunks"] = []
+                wizard_state["error"] = None
+                return
+
+            record_error = wizard_state.get("error")
+            if record_error:
+                wizard_state["error"] = None
+                status_label.set_text(f"录音设备错误: {record_error}")
+                btn_record.set_label("开始录制")
+                _set_record_handler(_start_recording)
+                return
 
             # Process recorded audio
             chunks_obj = wizard_state.get("chunks", [])
             if not chunks_obj:
                 status_label.set_text("未采集到音频，请重试")
                 btn_record.set_label("开始录制")
-                # Reconnect start handler
-                handler_id = wizard_state.get("record_handler_id")
-                if handler_id is not None:
-                    btn_record.disconnect(handler_id)
-                wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)
+                _set_record_handler(_start_recording)
                 return
 
             try:
@@ -246,11 +255,7 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
                 if samples.size < 16000:  # Less than 1 second at 16kHz
                     status_label.set_text("录音太短，请至少录制1秒")
                     btn_record.set_label("开始录制")
-                    # Reconnect start handler
-                    handler_id = wizard_state.get("record_handler_id")
-                    if handler_id is not None:
-                        btn_record.disconnect(handler_id)
-                    wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)
+                    _set_record_handler(_start_recording)
                     return
 
                 # Quality check using speaker_verify
@@ -264,11 +269,7 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
                     if not quality_ok:
                         status_label.set_text(f"样本质量不足: {reason}，请重新录制")
                         btn_record.set_label("开始录制")
-                        # Reconnect start handler
-                        handler_id = wizard_state.get("record_handler_id")
-                        if handler_id is not None:
-                            btn_record.disconnect(handler_id)
-                        wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)
+                        _set_record_handler(_start_recording)
                         return
                 except Exception:  # noqa: BLE001
                     pass  # Skip quality check if not available
@@ -282,23 +283,19 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
                 step = cast(int, wizard_state.get("step", 0))
                 status_label.set_text(f"样本 {step} 录制成功 ✓")
                 btn_record.set_label("开始录制")
-                # Reconnect start handler
-                handler_id = wizard_state.get("record_handler_id")
-                if handler_id is not None:
-                    btn_record.disconnect(handler_id)
-                wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)
+                _set_record_handler(_start_recording)
                 _update_ui()
 
             except Exception as exc:  # noqa: BLE001
                 status_label.set_text(f"处理失败: {type(exc).__name__}: {exc}")
                 btn_record.set_label("开始录制")
-                # Reconnect start handler
-                handler_id = wizard_state.get("record_handler_id")
-                if handler_id is not None:
-                    btn_record.disconnect(handler_id)
-                wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)
+                _set_record_handler(_start_recording)
 
         def _next_step(*_args: object) -> None:
+            if wizard_state.get("recording"):
+                _stop_recording(discard=True)
+                btn_record.set_label("开始录制")
+                _set_record_handler(_start_recording)
             step = cast(int, wizard_state.get("step", 0))
 
             if step == 4:
@@ -378,7 +375,7 @@ def open_speaker_enrollment_wizard(app: TrayApp) -> None:
 
         def _cancel(*_args: object) -> None:
             if wizard_state.get("recording"):
-                _stop_recording()
+                _stop_recording(discard=True)
             dialog.destroy()
 
         wizard_state["record_handler_id"] = btn_record.connect("clicked", _start_recording)

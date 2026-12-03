@@ -154,9 +154,11 @@ def run_continuous_dictation(
     def _fail(reason: str, *, outcome: str) -> None:
         nonlocal failed, asr, corrector
         failed = True
-        if cancel_event.is_set() and outcome not in {"stale"}:
-            # A controller cancel (deadline/exit) outranks the local failure
-            # classification: the turn was cancelled, not lost.
+        if cancel_event.is_set() and outcome not in {"stale", "uncertain"}:
+            # A controller cancel (deadline/exit) outranks local non-terminal
+            # failure classifications, but never downgrades "stale" or
+            # "uncertain" — an uncertain commit may already have written text
+            # and must keep its incomplete flag and recovery_text.
             outcome = "cancelled"
             reason = "realtime_cancelled"
         worker.error = reason
