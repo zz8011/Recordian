@@ -495,10 +495,31 @@ def choose_record_backend(requested_backend: str, ffmpeg_bin: str | None) -> str
     raise RuntimeError("no recorder available: need ffmpeg(pulse) or arecord")
 
 
+def _strip_lexicon_only_lines(text: str) -> str:
+    """Keep prose instructions from asr_context while dropping pure lexicon-list lines
+    already promoted into the dynamic Tier-1 hotword channel (prevents prompt duplication)."""
+    from .hotword_corrector import _looks_like_sentence
+
+    kept: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _looks_like_sentence(line):
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def _resolve_asr_context(args: argparse.Namespace) -> str:
     # ASR context: merge "asr-*" preset + custom context.
     # Do not fall back to refine presets (default/formal/...) to avoid accidental override.
     asr_context_custom = str(getattr(args, "asr_context", "")).strip()
+    if asr_context_custom:
+        from .hotword_corrector import lexicon_registry_from_args
+
+        registry = lexicon_registry_from_args(args)
+        if registry is not None and (registry.snapshots() or registry.overrides().additions):
+            asr_context_custom = _strip_lexicon_only_lines(asr_context_custom)
     asr_context_preset = str(getattr(args, "asr_context_preset", "")).strip()
     asr_context_preset_text = ""
     if asr_context_preset:
@@ -773,18 +794,32 @@ def transcribe_and_commit(
     asr = provider.transcribe_file(audio_path, hotwords=hotwords)
     transcribe_latency_ms = (time.perf_counter() - t1) * 1000
     routing = resolve_remote_paste_routing(args)
-    from .hotword_corrector import correct_hotwords, lexicon_from_args
+    from .hotword_corrector import correct_hotwords, lexicon_from_args, resolve_tier2_lexicon
 
     text = asr.text
     _, replacements = lexicon_from_args(args)
-    if text.strip() and (hotwords or replacements) and bool(getattr(args, "enable_hotword_correction", True)):
+    corr_hotwords = list(hotwords)
+    tier2 = resolve_tier2_lexicon(args)
+    if tier2 is not None:
+        seen_h = set(corr_hotwords)
+        for t in tier2.terms:
+            if t not in seen_h:
+                seen_h.add(t)
+                corr_hotwords.append(t)
+        seen_r = {(s.lower(), d.lower()) for s, d in replacements}
+        for pair in tier2.exact_replacements:
+            key = (pair[0].lower(), pair[1].lower())
+            if key not in seen_r:
+                seen_r.add(key)
+                replacements.append(pair)
+    if text.strip() and (corr_hotwords or replacements) and bool(getattr(args, "enable_hotword_correction", True)):
         try:
             max_edits = max(0, int(getattr(args, "hotword_correction_edits", 1)))
         except Exception:
             max_edits = 1
         text, _changes = correct_hotwords(
             text,
-            hotwords,
+            corr_hotwords,
             max_ascii_edits=max_edits,
             replacements=replacements,
         )

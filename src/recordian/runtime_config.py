@@ -14,6 +14,9 @@ DEFAULT_WAKE_PREFIX = ["嗨", "嘿"]
 DEFAULT_WAKE_NAME = ["小二"]
 DEFAULT_OWNER_PROFILE = "~/.config/recordian/owner_voice_profile.json"
 DEFAULT_AUTO_LEXICON_DB = "~/.config/recordian/auto_lexicon.db"
+DEFAULT_LEXICON_DIR = "~/.local/share/recordian/lexicons"
+DEFAULT_LEXICON_OVERRIDES = "~/.config/recordian/user_lexicon_overrides.json"
+DEFAULT_LEXICON_TIER1_MAX = 24
 DEFAULT_REFINE_CAPTURE_PATH = "~/.local/share/recordian/refine-samples.jsonl"
 DEFAULT_EVAL_CAPTURE_DIR = "~/.local/share/recordian/eval-capture"
 
@@ -72,6 +75,26 @@ def normalize_semif_timeout_s(value: object, *, fallback: float = DEFAULT_SEMIF_
     if not math.isfinite(timeout) or timeout <= 0.0:
         return fallback
     return min(timeout, MAX_SEMIF_TIMEOUT_S)
+
+
+def normalize_lexicon_context_rules(value: object) -> list[dict[str, object]]:
+    """Normalize desktop window -> scope routing rules."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        pattern = str(item.get("pattern") or "").strip()
+        raw_scopes = item.get("scopes") or []
+        if isinstance(raw_scopes, str):
+            raw_scopes = [raw_scopes]
+        if not isinstance(raw_scopes, (list, tuple)):
+            continue
+        scopes = [str(s).strip() for s in raw_scopes if isinstance(s, str) and s.strip()]
+        if pattern and scopes:
+            out.append({"pattern": pattern, "scopes": scopes})
+    return out
 
 
 def normalize_contextual_aliases(value: object) -> list[dict[str, str]]:
@@ -278,6 +301,27 @@ def normalize_runtime_config(
         str(normalized.get("auto_lexicon_db", DEFAULT_AUTO_LEXICON_DB)).strip() or DEFAULT_AUTO_LEXICON_DB,
         base_dir=config_base_dir,
     )
+    if "enable_external_lexicons" in normalized:
+        normalized["enable_external_lexicons"] = bool(normalized.get("enable_external_lexicons", True))
+    if "lexicon_dir" in normalized:
+        normalized["lexicon_dir"] = _normalize_path_string(
+            str(normalized.get("lexicon_dir", DEFAULT_LEXICON_DIR)).strip() or DEFAULT_LEXICON_DIR,
+            base_dir=config_base_dir,
+        )
+    if "lexicon_overrides" in normalized:
+        normalized["lexicon_overrides"] = _normalize_path_string(
+            str(normalized.get("lexicon_overrides", DEFAULT_LEXICON_OVERRIDES)).strip() or DEFAULT_LEXICON_OVERRIDES,
+            base_dir=config_base_dir,
+        )
+    if "lexicon_tier1_max" in normalized:
+        try:
+            normalized["lexicon_tier1_max"] = max(0, int(normalized.get("lexicon_tier1_max", DEFAULT_LEXICON_TIER1_MAX)))
+        except (TypeError, ValueError):
+            normalized["lexicon_tier1_max"] = DEFAULT_LEXICON_TIER1_MAX
+    if "lexicon_max_classification" in normalized:
+        normalized["lexicon_max_classification"] = str(normalized.get("lexicon_max_classification") or "").strip().lower()
+    if "lexicon_context_rules" in normalized:
+        normalized["lexicon_context_rules"] = normalize_lexicon_context_rules(normalized.get("lexicon_context_rules"))
     if "capture_refine_samples_path" in normalized:
         normalized["capture_refine_samples_path"] = _normalize_path_string(
             normalized.get("capture_refine_samples_path", DEFAULT_REFINE_CAPTURE_PATH),

@@ -15,6 +15,9 @@ from recordian.eval_capture import DEFAULT_EVAL_CAPTURE_DIR
 from recordian.refine_capture import DEFAULT_REFINE_CAPTURE_PATH
 from recordian.runtime_config import (
     DEFAULT_JEV_TIMEOUT_S,
+    DEFAULT_LEXICON_DIR,
+    DEFAULT_LEXICON_OVERRIDES,
+    DEFAULT_LEXICON_TIER1_MAX,
     DEFAULT_SEMIF_TIMEOUT_S,
     MAX_JEV_TIMEOUT_S,
     MAX_SEMIF_TIMEOUT_S,
@@ -22,6 +25,7 @@ from recordian.runtime_config import (
     normalize_contextual_aliases,
     normalize_correction_provider,
     normalize_jev_timeout_s,
+    normalize_lexicon_context_rules,
     normalize_runtime_config,
     normalize_semif_timeout_s,
 )
@@ -416,6 +420,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max auto-learned hotwords mixed into ASR context (manual hotwords are never capped by this)",
     )
     parser.add_argument(
+        "--enable-external-lexicons",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Hot-reload external LexiconSnapshot v1 JSON files and persistent user overrides",
+    )
+    parser.add_argument(
+        "--lexicon-dir",
+        default=DEFAULT_LEXICON_DIR,
+        help="Directory containing external LexiconSnapshot v1 JSON files",
+    )
+    parser.add_argument(
+        "--lexicon-overrides",
+        default=DEFAULT_LEXICON_OVERRIDES,
+        help="Path to persistent user lexicon overrides JSON",
+    )
+    parser.add_argument(
+        "--lexicon-tier1-max",
+        type=int,
+        default=DEFAULT_LEXICON_TIER1_MAX,
+        help="Max dynamically ranked Tier-1 hotwords injected into ASR prompt",
+    )
+    parser.add_argument(
+        "--lexicon-max-classification",
+        default="",
+        help="Optional explicit ceiling (public|internal|confidential|owner_only) for lexicon entries",
+    )
+    parser.add_argument(
         "--enable-hotword-correction",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -606,6 +637,17 @@ def _parse_args_with_config(parser: argparse.ArgumentParser) -> argparse.Namespa
         args.auto_lexicon_max_auto_hotwords = max(0, int(getattr(args, "auto_lexicon_max_auto_hotwords", 15)))
     except Exception:
         args.auto_lexicon_max_auto_hotwords = 15
+    args.enable_external_lexicons = _coerce_bool(getattr(args, "enable_external_lexicons", True), default=True)
+    args.lexicon_dir = str(Path(str(getattr(args, "lexicon_dir", DEFAULT_LEXICON_DIR) or DEFAULT_LEXICON_DIR)).expanduser())
+    args.lexicon_overrides = str(
+        Path(str(getattr(args, "lexicon_overrides", DEFAULT_LEXICON_OVERRIDES) or DEFAULT_LEXICON_OVERRIDES)).expanduser()
+    )
+    try:
+        args.lexicon_tier1_max = max(0, int(getattr(args, "lexicon_tier1_max", DEFAULT_LEXICON_TIER1_MAX)))
+    except Exception:
+        args.lexicon_tier1_max = DEFAULT_LEXICON_TIER1_MAX
+    args.lexicon_max_classification = str(getattr(args, "lexicon_max_classification", "") or "").strip().lower()
+    args.lexicon_context_rules = normalize_lexicon_context_rules(getattr(args, "lexicon_context_rules", []))
     args.enable_hotword_correction = _coerce_bool(getattr(args, "enable_hotword_correction", True), default=True)
     try:
         args.hotword_correction_edits = max(0, int(getattr(args, "hotword_correction_edits", 1)))
@@ -759,6 +801,12 @@ def _save_runtime_config(args: argparse.Namespace) -> None:
         "auto_lexicon_min_accepts": getattr(args, "auto_lexicon_min_accepts", 2),
         "auto_lexicon_max_terms": getattr(args, "auto_lexicon_max_terms", 5000),
         "auto_lexicon_max_auto_hotwords": getattr(args, "auto_lexicon_max_auto_hotwords", 15),
+        "enable_external_lexicons": getattr(args, "enable_external_lexicons", True),
+        "lexicon_dir": getattr(args, "lexicon_dir", DEFAULT_LEXICON_DIR),
+        "lexicon_overrides": getattr(args, "lexicon_overrides", DEFAULT_LEXICON_OVERRIDES),
+        "lexicon_tier1_max": getattr(args, "lexicon_tier1_max", DEFAULT_LEXICON_TIER1_MAX),
+        "lexicon_max_classification": getattr(args, "lexicon_max_classification", ""),
+        "lexicon_context_rules": normalize_lexicon_context_rules(getattr(args, "lexicon_context_rules", [])),
         "enable_hotword_correction": getattr(args, "enable_hotword_correction", True),
         "hotword_correction_edits": getattr(args, "hotword_correction_edits", 1),
         "enable_particle_correction": getattr(args, "enable_particle_correction", False),

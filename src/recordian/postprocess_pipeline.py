@@ -13,7 +13,7 @@ from . import streaming_correction as _streaming_correction
 from .audio import wav_mono_rms
 from .continuous_dictation import MAX_IME_REBINDS
 from .eval_capture import append_eval_sample, resolve_eval_capture_dir
-from .hotword_corrector import correct_hotwords, lexicon_from_args
+from .hotword_corrector import correct_hotwords, lexicon_from_args, lexicon_registry_from_args, resolve_tier2_lexicon
 from .linux_commit import (
     CompositionRefusedError,
     open_composition_session,
@@ -804,6 +804,19 @@ def _apply_hotword_correction(
         return text
     _hotwords, replacements = lexicon_from_args(args)
     effective = list(hotwords or _hotwords)
+    tier2 = resolve_tier2_lexicon(args)
+    if tier2 is not None:
+        seen_terms = set(effective)
+        for t in tier2.terms:
+            if t not in seen_terms:
+                seen_terms.add(t)
+                effective.append(t)
+        seen_reps = {(s.lower(), d.lower()) for s, d in replacements}
+        for pair in tier2.exact_replacements:
+            key = (pair[0].lower(), pair[1].lower())
+            if key not in seen_reps:
+                seen_reps.add(key)
+                replacements.append(pair)
     if not effective and not replacements:
         return text
     try:
@@ -817,6 +830,10 @@ def _apply_hotword_correction(
         replacements=replacements,
     )
     if hotword_changes:
+        registry = lexicon_registry_from_args(args)
+        if registry is not None:
+            for _src, dst in hotword_changes:
+                registry.record_correction(dst)
         if log_changes:
             preview = "; ".join(f"{src}→{dst}" for src, dst in hotword_changes[:8])
             on_state({"event": "log", "message": f"hotword_corrected: {preview}"})
@@ -1767,6 +1784,13 @@ def run_postprocess_pipeline(context: PostprocessPipelineContext) -> None:
                     ),
                 }
             )
+        if bool(commit_info.get("committed")) and text.strip():
+            try:
+                registry = lexicon_registry_from_args(context.args)
+                if registry is not None:
+                    registry.record_committed_text(text)
+            except Exception:  # noqa: BLE001
+                pass
         if context.auto_lexicon is not None and bool(commit_info.get("committed")) and text.strip():
             try:
                 lexicon_source = _auto_lexicon_source(

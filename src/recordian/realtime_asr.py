@@ -579,7 +579,16 @@ def _start_realtime_asr_worker(
                 # module so tests can swap the factory or the class it builds.
                 factory = getattr(_streaming_correction, "corrector_from_args", None)
                 if callable(factory):
-                    return factory(args, merged, context=bounded_context)
+                    factory_kwargs: dict[str, Any] = {"context": bounded_context}
+                    registry = getattr(args, "_lexicon_registry", None)
+                    if registry is not None:
+                        try:
+                            fparams = inspect.signature(factory).parameters
+                        except (TypeError, ValueError):
+                            fparams = {}
+                        if "on_correction" in fparams:
+                            factory_kwargs["on_correction"] = registry.record_correction
+                    return factory(args, merged, **factory_kwargs)
                 kwargs: dict[str, Any] = {
                     "endpoint": str(getattr(args, "semif_endpoint", "") or ""),
                     "timeout_s": float(getattr(args, "semif_timeout_s", 0.12) or 0.12),

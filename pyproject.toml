@@ -31,6 +31,7 @@ recordian-wake-diagnose = "recordian.wake_diagnose:main"
 recordian-remote-paste-agent = "recordian.remote_paste.agent:main"
 recordian-agent = "recordian.agent_panel:main"
 recordian-vllm-realtime-probe = "recordian.vllm_realtime_probe:main"
+recordian-lex = "recordian.lexicon.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

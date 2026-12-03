@@ -15,19 +15,20 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 from .contextual_choice import CandidateEdit, Choice, apply_choices, judge_choices
 from .contextual_vocabulary import MIN_MARGIN as WORD_MIN_MARGIN
 from .contextual_vocabulary import MIN_TOP as WORD_MIN_TOP
-from .contextual_vocabulary import vocabulary_choice
+from .contextual_vocabulary import typed_alias_choice, vocabulary_choice
 from .hotword_corrector import (
+    PinyinLexiconIndex,
     _parse_replacement_pair,
     _protected_spans,
-    ambiguous_pinyin_span,
     correct_hotwords,
+    resolve_tier2_lexicon,
 )
 from .jev_judge import request_jev_choices
 from .judge_observability import emit_judge_event
@@ -354,6 +355,62 @@ def _alias_spans(
     return spans
 
 
+def _typed_alias_spans(
+    text: str,
+    aliases: list[tuple[str, str, str, str]],
+    *,
+    extra_protected: Sequence[tuple[int, int]] = (),
+    max_spans: int = _MAX_ALIAS_SPANS,
+) -> list[dict[str, object]]:
+    """Find unprotected occurrences of typed contextual aliases (heard, word, kind, meaning)."""
+    if not aliases or max_spans <= 0:
+        return []
+    protected = _protected_spans(text) + list(extra_protected)
+    candidates: list[tuple[int, int, str, str, str, str]] = []
+    for heard, word, kind, meaning in aliases:
+        if heard.isascii():
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(heard)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+        else:
+            pattern = re.compile(re.escape(heard))
+        for match in pattern.finditer(text):
+            start, end = match.start(), match.end()
+            surface = match.group(0)
+            if surface == word:
+                continue
+            if _overlaps_span(start, end, protected):
+                continue
+            if _meta_mention(text, start, end) or _negated_before(text, start):
+                continue
+            if heard.isascii() and kind == "tool" and _bare_person_alias(text, start, end):
+                continue
+            candidates.append((start, end, surface, word, kind, meaning))
+    candidates.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    spans: list[dict[str, object]] = []
+    occupied: list[tuple[int, int]] = []
+    for start, end, surface, word, kind, meaning in candidates:
+        if len(spans) >= max_spans:
+            break
+        if _overlaps_span(start, end, occupied):
+            continue
+        occupied.append((start, end))
+        spans.append(
+            {
+                "start": start,
+                "end": end,
+                "surface": surface,
+                "heard_surface": surface,
+                "word": word,
+                "kind": kind,
+                "meaning": meaning,
+                "judge_style": "typed",
+            }
+        )
+    return spans
+
+
 def _overlaps_span(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
     return any(start < stop and begin < end for begin, stop in spans)
 
@@ -450,8 +507,53 @@ class StreamingHotwordCorrector:
         contextual_aliases: object = None,
         provider: str = "jev",
         jev_argv: Sequence[str] | None = None,
+        tier2_lexicon: Any | None = None,
+        allow_near_pinyin: bool | None = None,
+        on_correction: Callable[[str], None] | None = None,
     ) -> None:
-        self._terms, self._replacements, self._frequencies = _compile_hotwords(hotwords)
+        self._has_tier2_lexicon = tier2_lexicon is not None
+        self._on_correction = on_correction
+        self._meanings: dict[str, str] = {}
+        self._typed_aliases: list[tuple[str, str, str, str]] = []
+
+        if tier2_lexicon is not None:
+            # Untruncated O(1)-indexed lexicon from LexiconRegistry + any explicit hotword overrides.
+            base_terms, base_reps, base_freqs = _compile_hotwords(hotwords)
+            rep_seen: set[tuple[str, str]] = set()
+            merged_reps: list[tuple[str, str]] = []
+            for src, dst in list(base_reps) + list(getattr(tier2_lexicon, "exact_replacements", ()) or ()):
+                k = (src.lower(), dst.lower())
+                if k in rep_seen:
+                    continue
+                rep_seen.add(k)
+                merged_reps.append((src, dst))
+            term_seen: set[str] = set()
+            merged_terms: list[str] = []
+            merged_freqs: dict[str, int] = dict(base_freqs)
+            for t in [dst for _s, dst in merged_reps] + base_terms + list(getattr(tier2_lexicon, "terms", ()) or ()):
+                if t in term_seen:
+                    continue
+                term_seen.add(t)
+                merged_terms.append(t)
+                merged_freqs.setdefault(t, 1)
+            self._terms = merged_terms
+            self._replacements = merged_reps
+            self._frequencies = merged_freqs
+            entries_map = getattr(tier2_lexicon, "entries_by_term", None) or {}
+            for term, entry in entries_map.items():
+                meaning = str(getattr(entry, "meaning", "") or "").strip()
+                if meaning:
+                    self._meanings[str(term)] = meaning
+        else:
+            self._terms, self._replacements, self._frequencies = _compile_hotwords(hotwords)
+
+        self._allow_near_pinyin = bool(self._has_tier2_lexicon if allow_near_pinyin is None else allow_near_pinyin)
+        self._pinyin_index = PinyinLexiconIndex(
+            self._terms,
+            frequencies=self._frequencies,
+            allow_near_pinyin=self._allow_near_pinyin,
+            meanings=self._meanings,
+        )
         self._endpoint = endpoint
         self._timeout_s = timeout_s
         self._enabled = enabled
@@ -464,6 +566,21 @@ class StreamingHotwordCorrector:
         # never returned, never committed.
         self._context = str(context)[-_CONTEXT_LIMIT:]
         self._aliases = _normalize_contextual_aliases(contextual_aliases)
+        legacy_heard_words = {(h.lower(), w.lower()) for h, w, _m in self._aliases}
+        if tier2_lexicon is not None:
+            seen_typed: set[tuple[str, str]] = set()
+            for item in getattr(tier2_lexicon, "contextual_aliases", ()) or ():
+                heard = str(getattr(item, "heard", "") or "").strip()
+                word = str(getattr(item, "word", "") or "").strip()
+                kind = str(getattr(item, "kind", "term") or "term").strip().lower()
+                meaning = str(getattr(item, "meaning", "") or "").strip()
+                if not heard or not word or heard == word:
+                    continue
+                key = (heard.lower(), word.lower())
+                if key in legacy_heard_words or key in seen_typed:
+                    continue
+                seen_typed.add(key)
+                self._typed_aliases.append((heard, word, kind, meaning))
         self._cv = threading.Condition()
         self._pending: _Job | None = None
         self._inflight: _Job | None = None
@@ -614,14 +731,6 @@ class StreamingHotwordCorrector:
         if any(char in deterministic for char in "`\"'“”‘’「」『』【】"):
             return deterministic, None, []
         protected = self.semantic_protected_spans(deterministic)
-        span = ambiguous_pinyin_span(
-            deterministic,
-            self._terms,
-            frequencies=self._frequencies,
-            is_eligible=lambda start, end: (
-                not _meta_mention(deterministic, start, end) and not _overlaps_span(start, end, protected)
-            ),
-        )
         # The software-context gate is applied per clause inside _alias_spans.
         alias_spans = _alias_spans(
             deterministic,
@@ -629,15 +738,43 @@ class StreamingHotwordCorrector:
             self._context,
             extra_protected=protected,
         )
-        return deterministic, span, alias_spans
+        occupied = [(int(cast(int, a["start"])), int(cast(int, a["end"]))) for a in alias_spans]
+        remaining_slots = max(0, _MAX_ALIAS_SPANS - len(alias_spans))
+        typed_spans = _typed_alias_spans(
+            deterministic,
+            self._typed_aliases,
+            extra_protected=protected + occupied,
+            max_spans=remaining_slots,
+        )
+        all_alias_spans = alias_spans + typed_spans
+        alias_occupied = [(int(cast(int, a["start"])), int(cast(int, a["end"]))) for a in all_alias_spans]
+        span = self._pinyin_index.find_span(
+            deterministic,
+            is_eligible=lambda start, end: (
+                not _meta_mention(deterministic, start, end)
+                and not _overlaps_span(start, end, protected)
+                and not _overlaps_span(start, end, alias_occupied)
+            ),
+        )
+        return deterministic, span, all_alias_spans
+
+    def _notify_correction(self, term: str) -> None:
+        if self._on_correction is None or not term:
+            return
+        try:
+            self._on_correction(term)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _deterministic(self, text: str) -> str:
-        corrected, _changes = correct_hotwords(
+        corrected, changes = correct_hotwords(
             text,
             self._terms,
             max_ascii_edits=0,
             replacements=self._replacements,
         )
+        for _src, dst in changes:
+            self._notify_correction(dst)
         return corrected
 
     def semantic_protected_spans(self, text: str) -> list[tuple[int, int]]:
@@ -657,7 +794,7 @@ class StreamingHotwordCorrector:
         # previously inactive no-alias configurations needs a separate quality
         # and latency gate; unifying their executor must not opt users in.
         if self._provider == "jev":
-            return bool(self._aliases)
+            return bool(self._aliases or self._typed_aliases or self._has_tier2_lexicon)
         return bool(self._endpoint)
 
     def _ready_cached_locked(self, text: str) -> bool:
@@ -875,18 +1012,46 @@ class StreamingHotwordCorrector:
             )
             if updated != deterministic:
                 self._publish_partial(job, updated)
+                for cand in cast(list[object], span["candidates"]):
+                    c_str = str(cand)
+                    if c_str in updated and c_str not in deterministic:
+                        self._notify_correction(c_str)
+                        break
 
-        # Semantic-role judgments: one request per distinct clause, at most
-        # _MAX_ALIAS_SPANS distinct clause questions. Batching several spans
-        # into one request measurably degraded per-span accuracy on the
-        # reference service, but clauses with the exact same text share one
-        # verdict inside this job, so a repeated sentence stays inside one
-        # bounded budget.
+        # Semantic-role and typed contextual alias judgments: one request per
+        # distinct span/clause, at most _MAX_ALIAS_SPANS distinct questions.
         alias_edits: list[tuple[int, int, str, str]] = []
         verdicts: dict[tuple[str, str, str, str], str | None] = {}
         for item in job.aliases:
             surface = str(item["surface"])
             word = str(item["word"])
+            if item.get("judge_style") == "typed":
+                built_alias = typed_alias_choice(deterministic, item, context=job.context)
+                if built_alias is None:
+                    continue
+                alias_state, alias_choice = built_alias
+                policy_kwargs = (
+                    {"min_top": WORD_MIN_TOP, "min_margin": WORD_MIN_MARGIN}
+                    if self._provider == "jev"
+                    else {}
+                )
+                decided = judge_choices(
+                    deterministic,
+                    alias_state,
+                    [alias_choice],
+                    request=lambda _budget, state, questions, **kwargs: ask(state, questions, **kwargs),
+                    timeout_s=timeout_s,
+                    **policy_kwargs,
+                )
+                if decided != deterministic:
+                    start = int(cast(int, item["start"]))
+                    end = int(cast(int, item["end"]))
+                    if deterministic[start:end] == surface and word != surface:
+                        alias_edits.append((start, end, surface, word))
+                        self._notify_correction(word)
+                        self._publish_partial(job, _apply_alias_edits(updated, alias_edits))
+                continue
+
             focus = str(item.get("focus") or job.deterministic)
             key = (surface, word, str(item["meaning"]), focus)
             if key not in verdicts:
@@ -912,6 +1077,7 @@ class StreamingHotwordCorrector:
             end = int(cast(int, item["end"]))
             if deterministic[start:end] == surface and word != surface:
                 alias_edits.append((start, end, surface, word))
+                self._notify_correction(word)
                 self._publish_partial(job, _apply_alias_edits(updated, alias_edits))
         # Offsets refer to the deterministic snapshot; apply right to left and
         # skip a span whose text shifted under an accepted pinyin replacement.
@@ -938,6 +1104,8 @@ def corrector_from_args(
     hotwords: list[str],
     *,
     context: str = "",
+    tier2_lexicon: Any | None = None,
+    on_correction: Callable[[str], None] | None = None,
 ) -> StreamingHotwordCorrector | ParticleCorrector:
     """Build a corrector with the standard SemIf wiring from CLI/config args.
 
@@ -950,6 +1118,7 @@ def corrector_from_args(
         timeout_s = normalize_jev_timeout_s(getattr(args, "jev_timeout_s", DEFAULT_JEV_TIMEOUT_S))
     else:
         timeout_s = normalize_semif_timeout_s(getattr(args, "semif_timeout_s", DEFAULT_SEMIF_TIMEOUT_S))
+    resolved_tier2 = tier2_lexicon if tier2_lexicon is not None else resolve_tier2_lexicon(args)
     corrector = StreamingHotwordCorrector(
         list(hotwords),
         endpoint=str(getattr(args, "semif_endpoint", "") or ""),
@@ -958,6 +1127,8 @@ def corrector_from_args(
         context=context,
         contextual_aliases=getattr(args, "contextual_aliases", None),
         provider=provider,
+        tier2_lexicon=resolved_tier2,
+        on_correction=on_correction,
     )
 
     if provider == "jev" and bool(getattr(args, "enable_particle_correction", False)):

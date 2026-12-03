@@ -44,6 +44,7 @@
 | `contextual_choice.py` / `contextual_vocabulary.py` | Shared whitelisted choices/span validation and bounded context for lexicon-backed Chinese homophones/names |
 | `spoken_formatting.py` / `text_cleanup.py` | Spoken numbers and URL dots, with literal-text protection |
 | `auto_lexicon.py` | Auto-learned hotword lexicon (fragment-filtered, separate auto quota) |
+| `lexicon/` | Pluggable two-tier dynamic lexicon (`LexiconSnapshot v1`, mtime hot-reload, outbound privacy gate, desktop-context Tier-1 routing, persistent overrides & `recordian-lex` CLI) |
 | `voice_wake.py` | Wake-word activation |
 | `postprocess_pipeline.py` | Text refinement pipeline |
 | `tray_app.py` | TrayApp class and `main()` entry point (tkinter overlay + menu wiring) |

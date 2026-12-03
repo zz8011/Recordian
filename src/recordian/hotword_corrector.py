@@ -17,8 +17,10 @@ Every replacement is returned so callers can log/inspect what changed.
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 # ASCII runs may join words with spaces so multiword hotwords ("vibe
 # coding") normalize as one phrase; runs without spaces stay single tokens.
@@ -238,12 +240,168 @@ def _correct_ascii(
     return text
 
 
+_NEAR_PINYIN_MIN_LEN = 3
+_NEAR_PINYIN_MAX_LEN = 6
+_FUZZY_INITIALS = (("zh", "z"), ("ch", "c"), ("sh", "s"))
+_FUZZY_FINALS = (("iang", "ian"), ("uang", "uan"), ("ang", "an"), ("eng", "en"), ("ing", "in"))
+_CONFUSABLE_INITIAL_PAIRS = frozenset({
+    ("l", "n"), ("n", "l"),
+    ("l", "r"), ("r", "l"),
+    ("l", "t"), ("t", "l"),
+    ("f", "h"), ("h", "f"),
+    ("z", "c"), ("c", "z"),
+})
+
+
+def _fuzzy_pinyin_bucket(syllable: str) -> str:
+    s = syllable
+    for src, dst in _FUZZY_INITIALS:
+        if s.startswith(src):
+            s = dst + s[len(src) :]
+            break
+    for src, dst in _FUZZY_FINALS:
+        if s.endswith(src) and len(s) > len(src):
+            s = s[: -len(src)] + dst
+            break
+    return s
+
+
+def _syllables_near(a: str, b: str) -> bool:
+    """Return True when two Mandarin syllables are acoustically confusable."""
+    if a == b:
+        return True
+    fa, fb = _fuzzy_pinyin_bucket(a), _fuzzy_pinyin_bucket(b)
+    if fa == fb:
+        return True
+    if len(a) >= 2 and len(b) >= 2:
+        if (a[0], b[0]) in _CONFUSABLE_INITIAL_PAIRS and a[1:] == b[1:]:
+            return True
+        if _levenshtein_at_most(a, b, 1) <= 1 and (a[-1] == b[-1] or a[0] == b[0]):
+            return True
+    return False
+
+
+class PinyinLexiconIndex:
+    """Pre-indexed O(1) exact and optional 1-syllable near-homophone lookup."""
+
+    def __init__(
+        self,
+        hotwords: list[str],
+        *,
+        frequencies: Mapping[str, int] | None = None,
+        allow_near_pinyin: bool = False,
+        meanings: Mapping[str, str] | None = None,
+    ) -> None:
+        self._freq = dict(frequencies or {})
+        self._allow_near = bool(allow_near_pinyin)
+        self._meanings = dict(meanings or {})
+        self._order: dict[str, int] = {}
+        self._by_exact: dict[tuple[str, ...], list[str]] = {}
+        # (length, masked_pos, remaining_tuple) -> [(term, full_pinyin)]
+        self._by_masked: dict[tuple[int, int, tuple[str, ...]], list[tuple[str, tuple[str, ...]]]] = {}
+        self._by_fuzzy_exact: dict[tuple[str, ...], list[tuple[str, tuple[str, ...]]]] = {}
+
+        for raw in hotwords:
+            term = str(raw).strip()
+            if term in self._order or not _CJK_CHAR_RE.match(term):
+                continue
+            if not _CJK_MIN_LEN <= len(term) <= _CJK_MAX_LEN:
+                continue
+            pinyin = _pinyin_sequence(term)
+            if not pinyin or len(pinyin) != len(term):
+                continue
+            self._order[term] = len(self._order)
+            self._by_exact.setdefault(pinyin, []).append(term)
+            if self._allow_near and _NEAR_PINYIN_MIN_LEN <= len(term) <= _NEAR_PINYIN_MAX_LEN:
+                fuzzy_key = tuple(_fuzzy_pinyin_bucket(s) for s in pinyin)
+                self._by_fuzzy_exact.setdefault(fuzzy_key, []).append((term, pinyin))
+                n = len(pinyin)
+                for pos in range(n):
+                    masked = pinyin[:pos] + pinyin[pos + 1 :]
+                    self._by_masked.setdefault((n, pos, masked), []).append((term, pinyin))
+
+        self._lengths = sorted({len(term) for term in self._order}, reverse=True)
+
+    @property
+    def empty(self) -> bool:
+        return not self._by_exact
+
+    def find_span(
+        self,
+        text: str,
+        *,
+        is_eligible: Callable[[int, int], bool] | None = None,
+    ) -> dict[str, object] | None:
+        if not self._by_exact:
+            return None
+        protected = _protected_spans(text)
+        for match in _CJK_RUN_RE.finditer(text):
+            run = match.group(0)
+            origin = match.start()
+            run_pinyin = _pinyin_sequence(run)
+            if not run_pinyin or len(run_pinyin) != len(run):
+                continue
+            for offset in range(len(run)):
+                for length in self._lengths:
+                    if offset + length > len(run):
+                        continue
+                    start = origin + offset
+                    end = start + length
+                    if _overlaps(start, end, protected):
+                        continue
+                    window = text[start:end]
+                    window_pinyin = run_pinyin[offset : offset + length]
+
+                    exact_pool = self._by_exact.get(window_pinyin) or []
+                    exact_cands = [t for t in exact_pool if t != window]
+                    near_cands: list[str] = []
+                    if self._allow_near and _NEAR_PINYIN_MIN_LEN <= length <= _NEAR_PINYIN_MAX_LEN:
+                        seen_near = set(exact_cands) | {window}
+                        # 1) Fuzzy-pinyin equivalent (e.g. zh/z, an/ang, en/eng, in/ing)
+                        fuzzy_key = tuple(_fuzzy_pinyin_bucket(s) for s in window_pinyin)
+                        for term, _tp in self._by_fuzzy_exact.get(fuzzy_key) or ():
+                            if term not in seen_near:
+                                seen_near.add(term)
+                                near_cands.append(term)
+                        # 2) Leave-one-syllable-out acoustically near syllable (e.g. ben-li-lun -> ben-ti-lun)
+                        for pos in range(length):
+                            masked = window_pinyin[:pos] + window_pinyin[pos + 1 :]
+                            for term, tp in self._by_masked.get((length, pos, masked)) or ():
+                                if term in seen_near:
+                                    continue
+                                if _syllables_near(window_pinyin[pos], tp[pos]):
+                                    seen_near.add(term)
+                                    near_cands.append(term)
+
+                    if not exact_cands and not near_cands:
+                        continue
+                    if is_eligible is not None and not is_eligible(start, end):
+                        continue
+                    exact_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
+                    near_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
+                    candidates = (exact_cands + near_cands)[:7]
+                    span: dict[str, object] = {
+                        "start": start,
+                        "end": end,
+                        "surface": window,
+                        "candidates": candidates,
+                    }
+                    if self._meanings:
+                        span_meanings = {c: self._meanings[c] for c in candidates if self._meanings.get(c)}
+                        if span_meanings:
+                            span["meanings"] = span_meanings
+                    return span
+        return None
+
+
 def ambiguous_pinyin_span(
     text: str,
     hotwords: list[str],
     *,
     frequencies: dict[str, int] | None = None,
     is_eligible: Callable[[int, int], bool] | None = None,
+    allow_near_pinyin: bool = False,
+    meanings: Mapping[str, str] | None = None,
 ) -> dict[str, object] | None:
     """Return one ambiguous CJK span, or None.
 
@@ -251,54 +409,13 @@ def ambiguous_pinyin_span(
     Frequency is a sort key, not evidence that a candidate is correct.
     The leftmost unprotected window wins; longer hotwords win at that offset.
     """
-    freq = frequencies or {}
-    order: dict[str, int] = {}
-    by_pinyin: dict[tuple[str, ...], list[str]] = {}
-    for raw in hotwords:
-        term = str(raw).strip()
-        if term in order or not _CJK_CHAR_RE.match(term):
-            continue
-        if not _CJK_MIN_LEN <= len(term) <= _CJK_MAX_LEN:
-            continue
-        pinyin = _pinyin_sequence(term)
-        if not pinyin or len(pinyin) != len(term):
-            continue
-        order[term] = len(order)
-        by_pinyin.setdefault(pinyin, []).append(term)
-    if not by_pinyin:
-        return None
-
-    protected = _protected_spans(text)
-    lengths = sorted({len(term) for term in order}, reverse=True)
-    for match in _CJK_RUN_RE.finditer(text):
-        run = match.group(0)
-        origin = match.start()
-        for offset in range(len(run)):
-            for length in lengths:
-                if offset + length > len(run):
-                    continue
-                start = origin + offset
-                end = start + length
-                if _overlaps(start, end, protected):
-                    continue
-                window = text[start:end]
-                window_pinyin = _pinyin_sequence(window)
-                pooled = by_pinyin.get(window_pinyin) if window_pinyin else None
-                if not pooled:
-                    continue
-                candidates = [term for term in pooled if term != window]
-                if not candidates:
-                    continue
-                if is_eligible is not None and not is_eligible(start, end):
-                    continue
-                candidates.sort(key=lambda term: (-int(freq.get(term, 0)), order[term]))
-                return {
-                    "start": start,
-                    "end": end,
-                    "surface": window,
-                    "candidates": candidates[:7],
-                }
-    return None
+    index = PinyinLexiconIndex(
+        hotwords,
+        frequencies=frequencies,
+        allow_near_pinyin=allow_near_pinyin,
+        meanings=meanings,
+    )
+    return index.find_span(text, is_eligible=is_eligible)
 
 
 _REPLACEMENT_RE = re.compile(r"^\s*(.+?)\s*(?:->|→|=>|＝>)\s*(.+?)\s*$")
@@ -431,14 +548,21 @@ def _replace_outside_protected(
     for src, dst in ordered:
         if not src or src == dst:
             continue
+        ascii_src = src.isascii()
+        needle = src.lower() if ascii_src else src
         search_from = 0
         while True:
-            index = updated.find(src, search_from)
+            haystack = updated.lower() if ascii_src else updated
+            index = haystack.find(needle, search_from)
             if index < 0:
                 break
             end = index + len(src)
+            actual = updated[index:end]
+            if actual == dst:
+                search_from = end
+                continue
             blocked = _overlaps(index, end, _protected_spans(updated))
-            if src.isascii() and not _ascii_bounded(updated, index, end):
+            if ascii_src and not _ascii_bounded(updated, index, end):
                 blocked = True
             # A mixed-script alias such as claw的c must not consume only the
             # first ASCII letter of claw的cli or claw的code.
@@ -448,7 +572,7 @@ def _replace_outside_protected(
             # (claw的opus5.5); only another ASCII letter or underscore means
             # this was a truncated word (claw的c within claw的cli).
             if (
-                not src.isascii()
+                not ascii_src
                 and _ascii_word_char(src[-1])
                 and end < len(updated)
                 and updated[end].isascii()
@@ -459,7 +583,7 @@ def _replace_outside_protected(
                 search_from = index + 1
                 continue
             updated = updated[:index] + dst + updated[end:]
-            changes.append((src, dst))
+            changes.append((actual, dst))
             search_from = index + len(dst)
     return updated, changes
 
@@ -502,8 +626,83 @@ def lexicon_from_args(args: object) -> tuple[list[str], list[tuple[str, str]]]:
     return hotwords, replacements
 
 
-def compose_effective_hotwords(args: object, auto_lexicon: object | None = None) -> list[str]:
-    hotwords, _replacements = lexicon_from_args(args)
+def _active_asr_endpoint(args: object) -> tuple[str, str]:
+    provider = str(getattr(args, "asr_provider", "qwen-asr") or "qwen-asr").strip().lower()
+    if provider == "confucius-asr":
+        endpoint = str(getattr(args, "asr_realtime_endpoint", "") or "").strip()
+    elif provider == "qwen-asr-service":
+        endpoint = str(getattr(args, "qwen_service_endpoint", "") or "").strip()
+    elif provider == "http-cloud":
+        endpoint = str(getattr(args, "asr_endpoint", "") or "").strip()
+    else:
+        endpoint = ""
+    return provider, endpoint
+
+
+def lexicon_registry_from_args(args: object) -> Any | None:
+    """Build or retrieve a LexiconRegistry when external lexicons are explicitly configured on *args*.
+
+    Bare mock namespaces in unit tests that do not define ``enable_external_lexicons``
+    return ``None`` so legacy tests stay isolated from user files on disk.
+    """
+    existing = getattr(args, "_lexicon_registry", None)
+    if existing is not None:
+        return existing
+    if os.environ.get("RECORDIAN_DISABLE_EXTERNAL_LEXICONS", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    if not hasattr(args, "enable_external_lexicons"):
+        return None
+    if not bool(getattr(args, "enable_external_lexicons", False)):
+        return None
+    from .lexicon.overrides import DEFAULT_OVERRIDES_PATH
+    from .lexicon.registry import DEFAULT_LEXICON_DIR, DEFAULT_TIER1_MAX_HOTWORDS, LexiconRegistry
+
+    return LexiconRegistry(
+        lexicon_dir=str(getattr(args, "lexicon_dir", DEFAULT_LEXICON_DIR) or DEFAULT_LEXICON_DIR),
+        overrides_path=str(getattr(args, "lexicon_overrides", DEFAULT_OVERRIDES_PATH) or DEFAULT_OVERRIDES_PATH),
+        context_rules=getattr(args, "lexicon_context_rules", ()) or (),
+        tier1_max_hotwords=int(getattr(args, "lexicon_tier1_max", DEFAULT_TIER1_MAX_HOTWORDS)),
+        enabled=True,
+    )
+
+
+def _auto_hotwords_tail(auto_lexicon: object | None, manual_hotwords: list[str]) -> list[str]:
+    compose = getattr(auto_lexicon, "compose_hotwords", None)
+    if not callable(compose):
+        return []
+    try:
+        composed = list(compose(manual_hotwords))
+    except Exception:
+        return []
+    manual_lower = {m.lower() for m in manual_hotwords}
+    return [t for t in composed if t.lower() not in manual_lower]
+
+
+def compose_effective_hotwords(
+    args: object,
+    auto_lexicon: object | None = None,
+    *,
+    lexicon_registry: Any | None = None,
+) -> list[str]:
+    hotwords, replacements = lexicon_from_args(args)
+    registry = lexicon_registry if lexicon_registry is not None else lexicon_registry_from_args(args)
+    if registry is not None:
+        try:
+            provider, endpoint = _active_asr_endpoint(args)
+            auto_tail = _auto_hotwords_tail(auto_lexicon, hotwords)
+            selected = registry.select_tier1_hotwords(
+                manual_hotwords=hotwords,
+                manual_replacements=replacements,
+                manual_aliases=getattr(args, "contextual_aliases", ()) or (),
+                auto_hotwords=auto_tail,
+                provider=provider,
+                endpoint=endpoint,
+                explicit_max_classification=str(getattr(args, "lexicon_max_classification", "") or "") or None,
+            )
+            if selected:
+                return list(selected)
+        except Exception:
+            pass
     compose = getattr(auto_lexicon, "compose_hotwords", None)
     if callable(compose):
         try:
@@ -511,6 +710,34 @@ def compose_effective_hotwords(args: object, auto_lexicon: object | None = None)
         except Exception:
             return hotwords
     return hotwords
+
+
+def resolve_tier2_lexicon(
+    args: object,
+    auto_lexicon: object | None = None,
+    *,
+    lexicon_registry: Any | None = None,
+) -> Any | None:
+    """Resolve the untruncated Tier-2 correction bundle if external lexicons are active."""
+    registry = lexicon_registry if lexicon_registry is not None else lexicon_registry_from_args(args)
+    if registry is None:
+        return None
+    hotwords, replacements = lexicon_from_args(args)
+    auto_tail = _auto_hotwords_tail(auto_lexicon, hotwords)
+    corr_provider = str(getattr(args, "correction_provider", "jev") or "jev").strip().lower()
+    corr_endpoint = str(getattr(args, "semif_endpoint", "") or "").strip()
+    try:
+        return registry.build_tier2_bundle(
+            manual_hotwords=hotwords,
+            manual_replacements=replacements,
+            manual_aliases=getattr(args, "contextual_aliases", ()) or (),
+            auto_hotwords=auto_tail,
+            provider=corr_provider,
+            endpoint=corr_endpoint,
+            explicit_max_classification=str(getattr(args, "lexicon_max_classification", "") or "") or None,
+        )
+    except Exception:
+        return None
 
 
 def correct_hotwords(

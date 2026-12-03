@@ -206,11 +206,36 @@ def build_ptt_hotkey_handlers(
             auto_lexicon = None
             on_state({"event": "log", "message": f"auto_lexicon_disabled: {type(exc).__name__}: {exc}"})
 
+    lexicon_registry = None
+    try:
+        from .hotword_corrector import lexicon_registry_from_args
+
+        lexicon_registry = lexicon_registry_from_args(args)
+        if lexicon_registry is not None:
+            args._lexicon_registry = lexicon_registry
+            if args.debug_diagnostics:
+                st = lexicon_registry.status()
+                on_state(
+                    {
+                        "event": "log",
+                        "message": (
+                            "diag dynamic_lexicon enabled"
+                            f" snapshots={len(st.get('snapshots') or [])}"
+                            f" tier1={st.get('tier1_count', 0)}"
+                            f" tier2={st.get('tier2_terms', 0)}"
+                        ),
+                    }
+                )
+    except Exception as exc:  # noqa: BLE001
+        lexicon_registry = None
+        if args.debug_diagnostics:
+            on_state({"event": "log", "message": f"diag dynamic_lexicon_disabled: {type(exc).__name__}: {exc}"})
+
     def _resolve_hotwords() -> list[str]:
         from .hotword_corrector import compose_effective_hotwords
 
         try:
-            return compose_effective_hotwords(args, auto_lexicon=auto_lexicon)
+            return compose_effective_hotwords(args, auto_lexicon=auto_lexicon, lexicon_registry=lexicon_registry)
         except Exception as exc:  # noqa: BLE001
             if args.debug_diagnostics:
                 on_state({"event": "log", "message": f"diag auto_lexicon_compose_failed: {exc}"})
