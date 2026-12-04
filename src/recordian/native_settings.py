@@ -21,6 +21,8 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
+SETTINGS_BRAND_ICON = ROOT / "ui_assets/recordian-app.svg"
+SETTINGS_WINDOW_ICON = ROOT / "ui_assets/recordian-app-64.png"
 _CSS_PROVIDER = None
 PAGES = [
     ("preferences", "⌂", "偏好设置", "让 Recordian 适合你的日常使用。"),
@@ -36,9 +38,22 @@ PAGES = [
 ]
 
 
+def _build_brand_mark(window, size: int = 36):
+    """Render the official rounded-square Recordian logo at the window's HiDPI scale."""
+    scale = max(1, int(window.get_scale_factor() or 1))
+    px = size * scale
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(SETTINGS_BRAND_ICON), px, px, True)
+    if scale > 1 and hasattr(Gdk, "cairo_surface_create_from_pixbuf"):
+        surface = Gdk.cairo_surface_create_from_pixbuf(pixbuf, scale, None)
+        return Gtk.Image.new_from_surface(surface)
+    return Gtk.Image.new_from_pixbuf(pixbuf)
+
+
 def apply_settings_style(window):
     """One scoped provider shared by settings and its auxiliary GTK panels."""
     global _CSS_PROVIDER
+    GLib.set_prgname("recordian")
+    GLib.set_application_name("Recordian")
     styled(window, "recordian-settings")
     if _CSS_PROVIDER is None:
         _CSS_PROVIDER = Gtk.CssProvider()
@@ -46,7 +61,7 @@ def apply_settings_style(window):
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), _CSS_PROVIDER, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
-    window.set_icon_from_file(str(ROOT / "ui_assets/recordian-app-64.png"))
+    window.set_icon_from_file(str(SETTINGS_WINDOW_ICON))
 
 
 def styled(widget, *classes):
@@ -133,10 +148,8 @@ class NativeSettingsWindow:
         self.window.add(root)
         top = styled(box(False, 12), "topbar")
         root.pack_start(top, False, False, 0)
-        mark = Gtk.Image.new_from_pixbuf(
-            GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ROOT / "ui_assets/recordian-mark-golden.svg"), -1, 32, True)
-        )
-        self.window.set_icon_from_file(str(ROOT / "ui_assets/recordian-app-64.png"))
+        mark = _build_brand_mark(self.window, size=36)
+        self.window.set_icon_from_file(str(SETTINGS_WINDOW_ICON))
         top.pack_start(mark, False, False, 0)
         brand = box(spacing=3)
         brand.pack_start(label("Recordian", "brand"), False, False, 0)

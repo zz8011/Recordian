@@ -990,6 +990,9 @@ class TrayApp:
 
         from gi.repository import GLib
 
+        GLib.set_prgname("recordian")
+        GLib.set_application_name("Recordian")
+
         self._gtk = Gtk
         self._glib = GLib
 

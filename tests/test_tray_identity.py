@@ -56,3 +56,24 @@ def test_tray_redraws_only_when_visual_group_changes(monkeypatch):
         "recordian-tray-preparing-color-32.png",
         "recordian-tray-processing-color-32.png",
     ]
+
+
+def test_settings_panel_uses_official_rounded_tile_logo_and_wayland_app_id():
+    ui_assets = Path(tray_menu.__file__).parent / "ui_assets"
+    brand_svg = ui_assets / "recordian-app.svg"
+    window_png = ui_assets / "recordian-app-64.png"
+    assert brand_svg.is_file()
+    assert window_png.is_file()
+
+    svg_text = brand_svg.read_text(encoding="utf-8")
+    assert "#222127" in svg_text
+    assert "#E9A3BF" in svg_text
+
+    src_root = Path(tray_menu.__file__).parent
+    native_settings_src = (src_root / "native_settings.py").read_text(encoding="utf-8")
+    assert 'ui_assets/recordian-app.svg' in native_settings_src
+    assert 'recordian-mark-golden.svg' not in native_settings_src
+    assert 'GLib.set_prgname("recordian")' in native_settings_src
+
+    tray_app_src = (src_root / "tray_app.py").read_text(encoding="utf-8")
+    assert 'GLib.set_prgname("recordian")' in tray_app_src
