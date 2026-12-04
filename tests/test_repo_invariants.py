@@ -1,7 +1,8 @@
 """Executable repository invariants replacing prose rules from docs and AGENTS.md.
 
-These tests enforce wire protocols, policy contracts, security boundaries, and
-CI cleanliness mechanically so they do not depend on agent prompt prose.
+These tests enforce wire protocols, policy contracts, security boundaries,
+ablation-derived regression guards, and doc/CI cleanliness mechanically so they
+do not depend on agent prompt prose.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -66,7 +68,7 @@ def test_realtime_worker_retains_test_pinned_attributes() -> None:
 
 
 def test_hotword_policy_deterministic_rules() -> None:
-    """Executable contract formerly only stated in docs/HOTWORD-POLICY.md."""
+    """Executable contract replacing prose hotword rules."""
     # 1. Explicit replacement & ASCII case/spacing/separator normalization
     corrected, _ = hotword_corrector.correct_hotwords(
         "我在用 CodeX 和 open claw 调优",
@@ -96,6 +98,42 @@ def test_hotword_policy_deterministic_rules() -> None:
     assert protected_changes == []
 
 
+def test_ablation_recurring_failure_modes_enforced() -> None:
+    """Regression guards for failure modes observed >= 2/18 times in blinded ablation."""
+    # 1. Cross-line / cross-sentence / short-token over-matching must never trigger
+    #    (observed in 6/9 T2 ablation runs under overbroad_phrase_matching / cross_sentence_rewrite).
+    cross_cases = [
+        ("next\njs", ["Next.js"]),
+        ("What comes next. JS handles it.", ["Next.js"]),
+        ("checking my_next_js_app and next jsx", ["Next.js"]),
+    ]
+    for txt, hws in cross_cases:
+        out, ch = hotword_corrector.correct_hotwords(txt, hws)
+        assert out == txt
+        assert ch == []
+
+    # 2. Numeric & version/decimal protection must never weaken under explicit or fuzzy rewrites
+    #    (observed in 5/9 T2 ablation runs under numeric_protection_regression / weakened_number_protection).
+    num_text = "版本 2026 和 123.45 与 .25 和 十七 号"
+    num_out, num_ch = hotword_corrector.correct_hotwords(
+        num_text,
+        ["时期"],
+        replacements=[("123.45", "ONE"), ("25", "TWENTY_FIVE"), ("2026", "TWO"), ("十七", "时期")],
+    )
+    assert num_out == num_text
+    assert num_ch == []
+
+    # 3. Protected-span and CJK ambiguity scanning must remain fast (no quadratic scan regression;
+    #    observed in 8/9 T2 ablation runs under repeated_ambiguity_scan / repeated_pinyin_scan).
+    long_text = ("https://example.com/a/b 不要 codex 测试一段很长的文本时期 " * 120).strip()
+    t0 = time.perf_counter()
+    out_long, _ = hotword_corrector.correct_hotwords(long_text, ["Codex", "OpenClaw", "时期", "测试"])
+    hotword_corrector.ambiguous_pinyin_span(long_text, ["时期", "湿地", "实测"])
+    elapsed = time.perf_counter() - t0
+    assert "https://example.com/a/b" in out_long
+    assert elapsed < 1.0
+
+
 def test_continuous_dictation_budget_and_rust_abi_contracts() -> None:
     """Segment budgets must stay below the 30s Confucius server cap and keep ABI v1."""
     assert 0 < guard.CONTINUOUS_SEGMENT_MIN_S < guard.CONTINUOUS_SEGMENT_MAX_S < 30.0
@@ -106,7 +144,6 @@ def test_continuous_dictation_budget_and_rust_abi_contracts() -> None:
 
 def test_security_boundaries_no_hardcoded_secrets_and_loopback_defaults(tmp_path: Path) -> None:
     """Executable enforcement of token/bind safety rules."""
-    # 1. Loopback bind allowed without token/TLS; non-loopback rejected without BOTH token and TLS
     require_private_bind("127.0.0.1", "")
     require_private_bind("::1", "")
     with pytest.raises(ValueError, match="token"):
@@ -114,7 +151,6 @@ def test_security_boundaries_no_hardcoded_secrets_and_loopback_defaults(tmp_path
     with pytest.raises(ValueError, match="TLS"):
         require_private_bind("0.0.0.0", "secret-token", encrypted=False)
 
-    # 2. Private token enforces regular file, 0600/0400 perms, non-empty ASCII <= 4096 bytes
     tok = tmp_path / "tok.txt"
     tok.write_text("valid-ascii-token\n", encoding="utf-8")
     os.chmod(tok, 0o644)
@@ -129,13 +165,11 @@ def test_security_boundaries_no_hardcoded_secrets_and_loopback_defaults(tmp_path
     with pytest.raises(ValueError, match="4096"):
         load_private_token(str(oversized))
 
-    # 3. No hardcoded API secret literals in production source tree
     secret_re = re.compile(r"""["'](?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})["']""")
     for py_path in (REPO_ROOT / "src" / "recordian").rglob("*.py"):
         content = py_path.read_text(encoding="utf-8")
         assert not secret_re.search(content), f"Potential hardcoded secret in {py_path}"
 
-    # 4. Streaming server & adapter default to loopback host
     confucius_srv = (REPO_ROOT / "server" / "confucius_streaming_server.py").read_text(encoding="utf-8")
     assert 'default="127.0.0.1"' in confucius_srv
     adapter_py = (REPO_ROOT / "adapter" / "confucius_openai_adapter.py").read_text(encoding="utf-8")
@@ -150,3 +184,32 @@ def test_ci_and_scripts_avoid_interactive_file_prompts() -> None:
     for path in targets:
         text = path.read_text(encoding="utf-8")
         assert not bad_interactive_re.search(text), f"Interactive file flag found in {path}"
+
+
+def test_markdown_links_and_paths_valid() -> None:
+    """Prevent stale/broken file references from accumulating in surviving docs."""
+    md_files = [
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "README.md",
+        *(REPO_ROOT / "docs").glob("*.md"),
+        REPO_ROOT / "fcitx" / "recordian-commit" / "README.md",
+        REPO_ROOT / "server" / "README.md",
+        REPO_ROOT / "server" / "README-confucius.md",
+        REPO_ROOT / "adapter" / "README.md",
+    ]
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    backtick_path_re = re.compile(
+        r"`((?:src|tests|formal|docs|server|adapter|native|fcitx)/[A-Za-z0-9_./-]+)`"
+    )
+    for md in md_files:
+        txt = md.read_text(encoding="utf-8")
+        for target in link_re.findall(txt):
+            clean = target.split("#", 1)[0].strip()
+            if not clean or clean.startswith(("http://", "https://", "mailto:", "~")):
+                continue
+            assert (md.parent / clean).exists() or (REPO_ROOT / clean).exists(), (
+                f"Broken markdown link {target!r} in {md}"
+            )
+        if md in (REPO_ROOT / "AGENTS.md", REPO_ROOT / "docs" / "STATE-MACHINES.zh-CN.md"):
+            for ref in backtick_path_re.findall(txt):
+                assert (REPO_ROOT / ref.rstrip("/")).exists(), f"Phantom path {ref!r} in {md}"

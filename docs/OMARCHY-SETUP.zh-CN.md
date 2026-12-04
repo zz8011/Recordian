@@ -13,7 +13,7 @@
 - 常用词和一般设置通过托盘菜单管理。
 - 在本机 Wayland 模式中，按键由 Hyprland 管理，因此程序里的快捷键字段只读。
 
-模型现已设为启动常驻（用户管理器 Linger=yes），桌面服务登录后自动启动。当前使用官方 Q4_K_M + Q8 音频编码器的 CUDA 流式后端；详细实测见 [系统语音说明](SYSTEM-VOICE-INPUT.zh-CN.md)。托盘退出后，如需释放模型显存：
+模型现已设为启动常驻（用户管理器 Linger=yes），桌面服务登录后自动启动。当前使用官方 Q4_K_M + Q8 音频编码器的 CUDA 流式后端。托盘退出后，如需释放模型显存：
 
 ```sh
 systemctl --user stop recordian-confucius-asr.service
@@ -187,7 +187,7 @@ reset、敏感输入、真正的光标/选区/外部正文变化仍会终止会�
 
 ## 2026-09-27 系统默认语音输入与常驻
 
-Voxtype 服务已禁用，F9/Super+Ctrl+X/Super+Alt+D 改接 Recordian，右 Ctrl/右 Alt 保留。状态栏用户插件副本改读 Recordian。模型服务启用到 default.target（本机 Linger=yes），桌面服务启用到 graphical-session.target，覆盖此前“未添加自动启动”的状态。录音前静音输出、停止后恢复，进程退出由 ExecStopPost 补偿恢复。133 项测试通过、3 项跳过，虚拟音箱集成检查通过。详见 [系统接管与模型运行调研](SYSTEM-VOICE-INPUT.zh-CN.md)。
+Voxtype 服务已禁用，F9/Super+Ctrl+X/Super+Alt+D 改接 Recordian，右 Ctrl/右 Alt 保留。状态栏用户插件副本改读 Recordian。模型服务启用到 default.target（本机 Linger=yes），桌面服务启用到 graphical-session.target，覆盖此前“未添加自动启动”的状态。录音前静音输出、停止后恢复，进程退出由 ExecStopPost 补偿恢复。133 项测试通过、3 项跳过，虚拟音箱集成检查通过。
 
 
 ## 2026-09-27：ZCode 与富文本最终提交修复（用户验收通过）

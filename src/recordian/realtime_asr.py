@@ -582,6 +582,7 @@ def _start_realtime_asr_worker(
                     factory_kwargs: dict[str, Any] = {"context": bounded_context}
                     registry = getattr(args, "_lexicon_registry", None)
                     if registry is not None:
+                        fparams: Mapping[str, inspect.Parameter]
                         try:
                             fparams = inspect.signature(factory).parameters
                         except (TypeError, ValueError):

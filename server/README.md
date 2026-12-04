@@ -1,4 +1,4 @@
-> 安全默认值：服务仅监听回环地址。跨机器访问优先使用 SSH/Tailscale 加密隧道；直接暴露 ASR 时必须配置私有令牌和 TLS。见 [安全部署说明](../docs/SECURE-NETWORK.zh-CN.md)。
+> 安全默认值：服务仅监听回环地址（127.0.0.1）。跨机器访问优先使用 SSH/Tailscale 加密隧道；直接暴露 ASR 时必须配置私有令牌和 TLS（均由 `local_auth.py` 强制校验）。
 
 # Recordian 服务器部署指南
 

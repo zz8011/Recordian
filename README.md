@@ -60,8 +60,6 @@ Recordian 面向 Linux 桌面语音输入场景，核心目标是把常用语音
 
 GTK 3 是当前设置窗口的界面依赖，不表示功能缺失或需要迁移到 GTK 4。测试环境中 Python 3.14 / PyGObject 的 asyncio 弃用提示来自兼容层，与偏好页开关无关；开关以现有配置和服务能力为准。声纹注册需用户明确开始，VAD 和模型路径等未显示参数保留在配置文件中。
 
-本轮设备刷新修复、隔离 GTK 验证、可重复资源测量与未测范围见 [设置设备刷新验证](docs/SETTINGS-DEVICE-REFRESH.zh-CN.md)。
-
 ## 安装
 
 ### 1. 安装系统依赖
@@ -134,8 +132,6 @@ Linux 上可在安装前运行 `python scripts/build_native_core.py`，或在构
 UI、Agent、纠词和 C++/CUDA 模型仍沿用现有实现，推理调度保留 160 ms。
 未安装库时默认使用 Python；原生部署应显式设置 `RECORDIAN_NATIVE_CORE=required`，
 回滚使用 `RECORDIAN_NATIVE_CORE=python`。构建不会发生在录音回调中。
-系统依赖、平台 wheel、双 Python 环境部署和待完成的真实模型验收见
-[`Rust 运行时指南`](docs/RUST-RUNTIME.zh-CN.md)。
 
 ## 快速开始
 
@@ -215,16 +211,11 @@ recordian-vllm-realtime-probe --wav /path/to/sample.wav --model Qwen3-ASR-0.6B -
 - 故障排查：[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
 - Preset 说明：[`presets/README.md`](presets/README.md)
 - 版本历史：[`CHANGELOG.md`](CHANGELOG.md)
-- 项目结构与模块导航：[`INDEX.md`](INDEX.md)
 
 专项文档：
 
-- Rust 运行时构建、打包、部署与回滚：[`docs/RUST-RUNTIME.zh-CN.md`](docs/RUST-RUNTIME.zh-CN.md)（生产性能与自然麦克风验收仍待完成）
 - 本地 vLLM/OpenAI 兼容 ASR 配置示例：[`examples/hotkey.http-cloud.local-vllm.json`](examples/hotkey.http-cloud.local-vllm.json)
 - 本机 Confucius4-R2T2 流式 ASR：服务与实测限制见 [`server/README-confucius.md`](server/README-confucius.md)，配置示例 [`examples/hotkey.confucius-asr.local.json`](examples/hotkey.confucius-asr.local.json)（PTT：`Ctrl_R` 按住录音、松开结束；服务端单会话音频上限默认 30 秒，超限显式报错而非截断）
-- 流式输入法方案设计与验收：[`docs/STREAMING-IME-PLAN.zh-CN.md`](docs/STREAMING-IME-PLAN.zh-CN.md)；实测验证记录：[`docs/STREAMING-IME-VALIDATION.zh-CN.md`](docs/STREAMING-IME-VALIDATION.zh-CN.md)
-- 连续听写、语境纠词和口述数字网址：[`docs/CONTINUOUS-DICTATION.zh-CN.md`](docs/CONTINUOUS-DICTATION.zh-CN.md)
-- 热词纠错策略：[`docs/HOTWORD-POLICY.md`](docs/HOTWORD-POLICY.md)
 - Fcitx 输入法插件（预编辑/提交）：构建与安装见 [`fcitx/recordian-commit/README.md`](fcitx/recordian-commit/README.md) 与 `fcitx/recordian-commit/build.sh`；改动后需按该文档重载 Fcitx 生效
 
 ## 说明
