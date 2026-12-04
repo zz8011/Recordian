@@ -29,6 +29,8 @@ SPECS=(
     "ConfuciusWireProtocol"
     "StreamingCorrection"
     "TrayBackendAgentUI"
+    "ContinuousASRRecovery"
+    "SettingsDraftPersistence"
 )
 
 run_one() {
@@ -58,7 +60,7 @@ if [[ "${MODE}" == "--prove-bugs" ]]; then
         fi
     done
     echo ""
-    echo "All 5 pre-fix models confirmed with concrete TLC counterexamples."
+    echo "All ${#SPECS[@]} pre-fix models confirmed with concrete TLC counterexamples."
     exit 0
 fi
 
@@ -69,4 +71,4 @@ for spec in "${SPECS[@]}"; do
     run_one "${spec}" "${spec}.cfg"
 done
 echo ""
-echo "ALL 5 TLA+ SPECIFICATIONS VERIFIED WITH 0 VIOLATIONS."
+echo "ALL ${#SPECS[@]} TLA+ SPECIFICATIONS VERIFIED WITH 0 VIOLATIONS."
