@@ -19,6 +19,8 @@ class BaseTextRefiner(ABC):
         self.temperature = temperature
         self.prompt_template = prompt_template
         self.enable_thinking = enable_thinking
+        self.active_preset: str | None = None
+        self.postprocess_rule: str = "none"
 
     @property
     @abstractmethod
@@ -29,15 +31,21 @@ class BaseTextRefiner(ABC):
     def refine(self, text: str) -> str:
         raise NotImplementedError
 
-    def update_preset(self, preset_name: str) -> None:
-        """动态更新 preset（热切换）"""
+    def update_preset(self, preset_name: str) -> bool:
+        """动态更新 preset（热切换），同步解析 @postprocess 规则。"""
+        from recordian.postprocess_pipeline import _extract_refine_postprocess_rule
         from recordian.preset_manager import PresetManager
 
         preset_mgr = PresetManager()
         try:
-            self.prompt_template = preset_mgr.load_preset(preset_name)
+            raw_prompt = preset_mgr.load_preset(preset_name)
         except Exception:
-            pass
+            return False
+        rule, cleaned_prompt = _extract_refine_postprocess_rule(raw_prompt)
+        self.prompt_template = cleaned_prompt
+        self.postprocess_rule = rule
+        self.active_preset = preset_name
+        return True
 
     def _max_output_tokens_for_text(self, text: str) -> int:
         """Return a token budget large enough for long-form cleanup.

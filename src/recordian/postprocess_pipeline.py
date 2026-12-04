@@ -632,6 +632,24 @@ def _should_skip_llm_refine(args: argparse.Namespace, text: str) -> bool:
 # when a pattern is ambiguous, it does NOT count as a filler, the text
 # is refined, and triage stays out of the way.
 _REFINE_TRIAGE_MAX_CHARS = 40
+_TRIAGE_ELIGIBLE_PRESETS: frozenset[str] = frozenset({"", "default", "intent"})
+_TRANSLATION_PRESETS: frozenset[str] = frozenset({"english", "japanese", "korean", "arabic", "indonesian", "uyghur"})
+
+
+def _is_translation_preset(preset_name: str | None) -> bool:
+    return str(preset_name or "").strip().lower() in _TRANSLATION_PRESETS
+
+
+def _is_ascii_brand_term(token: str) -> bool:
+    s = str(token).strip()
+    return bool(s) and s.isascii() and any(ch.isalpha() for ch in s)
+
+
+def _filter_hotwords_for_preset(hotwords: list[str], preset_name: str | None) -> list[str]:
+    """Keep only ASCII/brand terms for translation presets so CJK words translate naturally."""
+    if not _is_translation_preset(preset_name):
+        return hotwords
+    return [t for t in hotwords if _is_ascii_brand_term(str(t))]
 
 _FILLER_STUTTER_RE = re.compile(r"([嗯呃诶哦啊])\1+")
 _FILLER_STANDALONE_RE = re.compile(r"(?:^|(?<=[\s，。！？；、…]))\s*[嗯呃诶哦啊]\s*(?=$|[\s，。！？；、…])")
@@ -664,29 +682,69 @@ def _count_dictation_fillers(text: str) -> int:
     return count
 
 
-def _refine_triage_skips(text: str) -> bool:
-    """True when the utterance is short AND filler-free (LLM adds nothing)."""
+def _refine_triage_skips(text: str, *, preset_name: str | None = "default") -> bool:
+    """True when the utterance is short AND filler-free on a cleanup-only preset."""
+    normalized_preset = str(preset_name or "").strip().lower()
+    if normalized_preset not in _TRIAGE_ELIGIBLE_PRESETS:
+        return False
     value = str(text or "").strip()
     if not value or len(value) >= _REFINE_TRIAGE_MAX_CHARS:
         return False
     return _count_dictation_fillers(value) == 0
 
 
-def _sync_refiner_preset(args: argparse.Namespace, refiner: Any, on_state: EventCallback) -> None:
+def _sync_refiner_preset(
+    args: argparse.Namespace,
+    refiner: Any,
+    on_state: EventCallback,
+    *,
+    default_postprocess_rule: str = "none",
+) -> tuple[str, str]:
+    """Sync singleton refiner with hotkey.json and return ``(active_preset, postprocess_rule)``."""
+    if str(getattr(args, "refine_prompt", "") or "").strip():
+        rule = (
+            str(getattr(refiner, "postprocess_rule", default_postprocess_rule) or "none")
+            if hasattr(refiner, "postprocess_rule")
+            else default_postprocess_rule
+        )
+        return "__custom__", rule
+
+    has_tracked_preset = hasattr(refiner, "active_preset") and refiner.active_preset is not None
+    current_preset = (
+        str(refiner.active_preset).strip()
+        if has_tracked_preset
+        else str(getattr(args, "refine_preset", "") or "").strip()
+    )
+    effective_rule = (
+        str(getattr(refiner, "postprocess_rule", default_postprocess_rule) or "none")
+        if has_tracked_preset and hasattr(refiner, "postprocess_rule")
+        else default_postprocess_rule
+    )
+
     if not hasattr(refiner, "update_preset"):
-        return
+        return current_preset, effective_rule
+
     try:
         config_path = getattr(args, "config_path", None)
         if config_path and Path(config_path).exists():
             current_config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-            new_preset = current_config.get("refine_preset", "default")
-            old_preset = getattr(args, "refine_preset", "default")
-            if new_preset != old_preset:
-                refiner.update_preset(new_preset)
-                args.refine_preset = new_preset
-                on_state({"event": "log", "message": f"已切换到 {new_preset} preset"})
+            new_preset = str(current_config.get("refine_preset", "default") or "default").strip() or "default"
+            if new_preset != current_preset:
+                updated = refiner.update_preset(new_preset)
+                if updated is False:
+                    on_state({"event": "log", "message": f"preset 热切换失败: 无法加载 {new_preset}"})
+                else:
+                    refiner.active_preset = new_preset
+                    current_preset = new_preset
+                    if hasattr(refiner, "postprocess_rule"):
+                        effective_rule = str(refiner.postprocess_rule or "none")
+                    on_state({"event": "log", "message": f"已切换到 {new_preset} preset"})
     except Exception as exc:  # noqa: BLE001
         on_state({"event": "log", "message": f"preset 热切换失败: {exc}"})
+
+    if current_preset:
+        args.refine_preset = current_preset
+    return current_preset, effective_rule
 
 
 def _run_refinement(
@@ -698,6 +756,13 @@ def _run_refinement(
     refine_postprocess_rule: str,
     on_state: EventCallback,
 ) -> tuple[str, float]:
+    active_preset, effective_rule = _sync_refiner_preset(
+        args,
+        refiner,
+        on_state,
+        default_postprocess_rule=refine_postprocess_rule,
+    )
+
     threshold = _resolve_refine_llm_max_len(args)
     if threshold > 0 and len(text) > threshold:
         refiner.last_refine_skipped = True
@@ -706,15 +771,15 @@ def _run_refinement(
                 "event": "log",
                 "message": (
                     f"refine_skip_long_text: len={len(text)} max_len_llm={threshold}"
-                    f" rule={refine_postprocess_rule or 'none'}"
+                    f" rule={effective_rule or 'none'}"
                     " — 长文跳过 LLM 精炼，仅做确定性清洗"
                 ),
             }
         )
-        cleaned = _apply_refine_postprocess(text, rule=refine_postprocess_rule)
+        cleaned = _apply_refine_postprocess(text, rule=effective_rule)
         return cleaned, 0.0
 
-    if _refine_triage_skips(text):
+    if _refine_triage_skips(text, preset_name=active_preset):
         # Short and clean: the deterministic layer is the whole result.
         # Emit a dedicated event so the trial can measure the trigger
         # rate from logs / refine samples.
@@ -726,16 +791,16 @@ def _run_refinement(
                 "message": (f"refine_triaged_skip: len={len(text)} — 短句无填充词，跳过 LLM 精炼，仅做确定性清洗"),
             }
         )
-        cleaned = _apply_refine_postprocess(text, rule=refine_postprocess_rule)
+        cleaned = _apply_refine_postprocess(text, rule=effective_rule)
         return cleaned, 0.0
 
     refiner.last_refine_skipped = False
-    _sync_refiner_preset(args, refiner, on_state)
 
     t1 = time.perf_counter()
     base_prompt_template = getattr(refiner, "prompt_template", None)
-    protected_terms = _select_refine_protected_terms(text, effective_hotwords)
-    correction_terms = _select_refine_correction_terms(text, effective_hotwords)
+    preset_hotwords = _filter_hotwords_for_preset(effective_hotwords, active_preset)
+    protected_terms = _select_refine_protected_terms(text, preset_hotwords)
+    correction_terms = _select_refine_correction_terms(text, preset_hotwords)
     prompt_with_guards = _build_refine_prompt_with_guards(base_prompt_template, protected_terms, correction_terms)
     if prompt_with_guards != base_prompt_template:
         refiner.prompt_template = prompt_with_guards
@@ -783,7 +848,7 @@ def _run_refinement(
     if refined_text.strip():
         on_state({"event": "log", "message": f"精炼后输出: text_chars={len(refined_text)}"})
         text = refined_text
-    text = _apply_refine_postprocess(text, rule=refine_postprocess_rule)
+    text = _apply_refine_postprocess(text, rule=effective_rule)
     return text, refine_latency_ms
 
 
@@ -1240,11 +1305,17 @@ def _run_refinement_streaming_commit(
     # (_should_skip_llm_refine), so the LLM rewrite runs: keep the
     # diagnostic marker consistent with _run_refinement.
     refiner.last_refine_skipped = False
-    _sync_refiner_preset(context.args, refiner, context.on_state)
+    active_preset, effective_rule = _sync_refiner_preset(
+        context.args,
+        refiner,
+        context.on_state,
+        default_postprocess_rule=context.refine_postprocess_rule,
+    )
 
     base_prompt_template = getattr(refiner, "prompt_template", None)
-    protected_terms = _select_refine_protected_terms(text, effective_hotwords)
-    correction_terms = _select_refine_correction_terms(text, effective_hotwords)
+    preset_hotwords = _filter_hotwords_for_preset(effective_hotwords, active_preset)
+    protected_terms = _select_refine_protected_terms(text, preset_hotwords)
+    correction_terms = _select_refine_correction_terms(text, preset_hotwords)
     prompt_with_guards = _build_refine_prompt_with_guards(base_prompt_template, protected_terms, correction_terms)
     if prompt_with_guards != base_prompt_template:
         refiner.prompt_template = prompt_with_guards
@@ -1337,7 +1408,7 @@ def _run_refinement_streaming_commit(
     # the non-streaming refiner: the preset's @postprocess rule
     # (zh-stutter-lite / repeat-lite) must not silently stop applying just
     # because the chunks streamed.
-    final_text = _apply_refine_postprocess(final_text, rule=context.refine_postprocess_rule).strip()
+    final_text = _apply_refine_postprocess(final_text, rule=effective_rule).strip()
     commit_info = _session_final_commit(
         session,
         streaming_committer,
@@ -1676,6 +1747,15 @@ def run_postprocess_pipeline(context: PostprocessPipelineContext) -> None:
                 )
             hotword_corrected = text != pre_correction_text
 
+            active_refine_preset = str(getattr(context.args, "refine_preset", "") or "").strip()
+            if context.refiner is not None and text.strip():
+                active_refine_preset, _ = _sync_refiner_preset(
+                    context.args,
+                    context.refiner,
+                    context.on_state,
+                    default_postprocess_rule=context.refine_postprocess_rule,
+                )
+
             if (
                 routing.commit_local
                 and _streaming_commit_enabled(context.args)
@@ -1684,7 +1764,7 @@ def run_postprocess_pipeline(context: PostprocessPipelineContext) -> None:
                 and context.prefetched_commit_info is None
                 and hasattr(context.refiner, "refine_stream")
                 and not _should_skip_llm_refine(context.args, text)
-                and not _refine_triage_skips(text)
+                and not _refine_triage_skips(text, preset_name=active_refine_preset)
             ):
                 try:
                     text, refine_latency_ms, commit_info = _run_refinement_streaming_commit(

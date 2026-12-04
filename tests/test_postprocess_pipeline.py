@@ -1552,3 +1552,312 @@ def test_run_refinement_still_refines_long_clean_text() -> None:
     assert calls == [long_clean]
     assert text == "整理后的长文"
     assert refiner.last_refine_skipped is False
+
+
+def test_refine_triage_only_applies_to_cleanup_presets() -> None:
+    from recordian.postprocess_pipeline import _refine_triage_skips, _run_refinement
+
+    short_clean = "把配置文件打开看一下"
+    for cleanup_preset in ("", "default", "intent", "Default", "INTENT"):
+        assert _refine_triage_skips(short_clean, preset_name=cleanup_preset) is True
+
+    non_cleanup_presets = (
+        "English",
+        "Japanese",
+        "Korean",
+        "Arabic",
+        "Indonesian",
+        "Uyghur",
+        "formal",
+        "summary",
+        "meeting",
+        "technical",
+        "code-comment",
+        "Extended",
+        "__custom__",
+    )
+    for preset in non_cleanup_presets:
+        assert _refine_triage_skips(short_clean, preset_name=preset) is False
+
+    class _PresetRefiner:
+        prompt_template = "preset prompt: {text}"
+
+        def __init__(self, preset: str) -> None:
+            self.preset = preset
+            self.calls: list[str] = []
+
+        def refine(self, text: str) -> str:  # noqa: ANN001
+            self.calls.append(str(text))
+            return f"[{self.preset}] {text}"
+
+    for preset in (
+        "English",
+        "Japanese",
+        "formal",
+        "summary",
+        "meeting",
+        "technical",
+        "code-comment",
+        "Extended",
+    ):
+        args = _triage_args()
+        args.refine_preset = preset
+        refiner = _PresetRefiner(preset)
+        text, _ = _run_refinement(
+            args=args,
+            refiner=refiner,
+            text=short_clean,
+            effective_hotwords=[],
+            refine_postprocess_rule="none",
+            on_state=lambda event: None,
+        )
+        assert refiner.calls == [short_clean]
+        assert text == f"[{preset}] {short_clean}"
+        assert refiner.last_refine_skipped is False
+
+    # Explicit custom prompt (--refine-prompt) must never be skipped by triage either.
+    custom_calls: list[str] = []
+
+    class _CustomPromptRefiner:
+        prompt_template = "Translate to English: {text}"
+
+        def refine(self, text: str) -> str:  # noqa: ANN001
+            custom_calls.append(str(text))
+            return "Open the config file"
+
+    custom_args = _triage_args()
+    custom_args.refine_preset = "intent"
+    custom_args.refine_prompt = "Translate to English: {text}"
+    custom_refiner = _CustomPromptRefiner()
+    custom_out, _ = _run_refinement(
+        args=custom_args,
+        refiner=custom_refiner,
+        text=short_clean,
+        effective_hotwords=[],
+        refine_postprocess_rule="none",
+        on_state=lambda event: None,
+    )
+    assert custom_calls == [short_clean]
+    assert custom_out == "Open the config file"
+    assert custom_refiner.last_refine_skipped is False
+
+
+def test_run_refinement_round_trip_hot_switch_with_cloned_args(tmp_path: Path) -> None:
+    from recordian.postprocess_pipeline import _extract_refine_postprocess_rule, _run_refinement
+    from recordian.preset_manager import PresetManager
+    from recordian.providers.base_text_refiner import BaseTextRefiner
+
+    config_path = tmp_path / "hotkey.json"
+    config_path.write_text(json.dumps({"refine_preset": "intent"}), encoding="utf-8")
+
+    raw_intent = PresetManager().load_preset("intent")
+    startup_rule, cleaned_intent = _extract_refine_postprocess_rule(raw_intent)
+    assert startup_rule == "zh-stutter-lite"
+
+    class _TrackingRefiner(BaseTextRefiner):
+        def __init__(self) -> None:
+            super().__init__(prompt_template=cleaned_intent)
+            self.active_preset = "intent"
+            self.postprocess_rule = startup_rule
+            self.seen_prompts: list[str] = []
+            self.update_calls: list[str] = []
+            self.next_output = "OK"
+
+        @property
+        def provider_name(self) -> str:
+            return "tracking"
+
+        def update_preset(self, preset_name: str) -> bool:
+            self.update_calls.append(preset_name)
+            return super().update_preset(preset_name)
+
+        def refine(self, text: str) -> str:
+            self.seen_prompts.append(str(self.prompt_template or ""))
+            return self.next_output
+
+    startup_args = argparse.Namespace(
+        refine_preset="intent",
+        config_path=str(config_path),
+        refine_max_len_llm=0,
+        enable_streaming_refine=False,
+        debug_diagnostics=False,
+    )
+    refiner = _TrackingRefiner()
+
+    # Turn 1: still on startup preset ("intent"), long filler text triggers LLM.
+    events_1: list[dict[str, object]] = []
+    clone_1 = argparse.Namespace(**vars(startup_args))
+    refiner.next_output = "请帮我确认这个配置。"
+    long_text = "嗯我就是想让你帮我看一下当前这个目录里面的几个配置文件有没有什么明显的语法错误或者遗漏项。"
+    out_1, _ = _run_refinement(
+        args=clone_1,
+        refiner=refiner,
+        text=long_text,
+        effective_hotwords=["本体论", "Recordian"],
+        refine_postprocess_rule=startup_rule,
+        on_state=events_1.append,
+    )
+    assert out_1 == "请帮我确认这个配置。"
+    assert refiner.update_calls == []
+    assert clone_1.refine_preset == "intent"
+    assert "<待整理口述>" in refiner.seen_prompts[-1]
+
+    # Switch tray config to English; next turn clones startup_args (still "intent").
+    config_path.write_text(json.dumps({"refine_preset": "English"}), encoding="utf-8")
+    events_2: list[dict[str, object]] = []
+    clone_2 = argparse.Namespace(**vars(startup_args))
+    # Phrase triggers English translation + tests CJK vs ASCII hotword filtering + zh-stutter-lite bypass.
+    refiner.next_output = "A check on Recordian ontology and CFLNX config."
+    out_2, _ = _run_refinement(
+        args=clone_2,
+        refiner=refiner,
+        text="检查一下 Recordian 的本体论和 CFLNX 配置",
+        effective_hotwords=["本体论", "北冥引擎", "Recordian", "CFLNX"],
+        refine_postprocess_rule=startup_rule,
+        on_state=events_2.append,
+    )
+    assert out_2 == "A check on Recordian ontology and CFLNX config."
+    assert refiner.last_refine_skipped is False
+    assert refiner.update_calls == ["English"]
+    assert refiner.active_preset == "English"
+    assert refiner.postprocess_rule == "none"
+    assert clone_2.refine_preset == "English"
+    prompt_2 = refiner.seen_prompts[-1]
+    assert "<待翻译口述>" in prompt_2
+    assert "@postprocess:" not in prompt_2
+    assert "Recordian" in prompt_2
+    assert "CFLNX" in prompt_2
+    assert "本体论" not in prompt_2
+    assert "北冥引擎" not in prompt_2
+    assert any("已切换到 English preset" in str(e.get("message", "")) for e in events_2)
+
+    # Turn 3: still English, freshly cloned startup_args -> no redundant update_preset call.
+    clone_3 = argparse.Namespace(**vars(startup_args))
+    refiner.next_output = "Open config."
+    out_3, _ = _run_refinement(
+        args=clone_3,
+        refiner=refiner,
+        text="打开配置",
+        effective_hotwords=[],
+        refine_postprocess_rule=startup_rule,
+        on_state=lambda event: None,
+    )
+    assert out_3 == "Open config."
+    assert refiner.update_calls == ["English"]
+    assert clone_3.refine_preset == "English"
+
+    # Turn 4: switch back to startup preset ("intent") while clone_4 starts with "intent"!
+    config_path.write_text(json.dumps({"refine_preset": "intent"}), encoding="utf-8")
+    events_4: list[dict[str, object]] = []
+    clone_4 = argparse.Namespace(**vars(startup_args))
+    refiner.next_output = "今天不要翻译成英文，保持中文输出，谢谢配合。"
+    out_4, _ = _run_refinement(
+        args=clone_4,
+        refiner=refiner,
+        text="嗯今天就是说不要翻译成英文，然后保持中文输出，谢谢配合，我们再核对一遍所有参数。",
+        effective_hotwords=[],
+        refine_postprocess_rule=startup_rule,
+        on_state=events_4.append,
+    )
+    assert out_4 == "今天不要翻译成英文，保持中文输出，谢谢配合。"
+    assert refiner.update_calls == ["English", "intent"]
+    assert refiner.active_preset == "intent"
+    assert refiner.postprocess_rule == "zh-stutter-lite"
+    assert clone_4.refine_preset == "intent"
+    assert "@postprocess:" not in (refiner.prompt_template or "")
+    assert "<待整理口述>" in refiner.seen_prompts[-1]
+    assert "<待翻译口述>" not in refiner.seen_prompts[-1]
+    assert any("已切换到 intent preset" in str(e.get("message", "")) for e in events_4)
+
+
+def test_streaming_commit_does_not_triage_skip_after_hot_switch_to_english(tmp_path: Path, monkeypatch) -> None:
+    from recordian.postprocess_pipeline import _extract_refine_postprocess_rule
+    from recordian.preset_manager import PresetManager
+    from recordian.providers.base_text_refiner import BaseTextRefiner
+
+    audio_path, state_events, result_events, error_events = _base_context(tmp_path)
+    config_path = tmp_path / "hotkey.json"
+    config_path.write_text(json.dumps({"refine_preset": "English"}), encoding="utf-8")
+
+    raw_intent = PresetManager().load_preset("intent")
+    startup_rule, cleaned_intent = _extract_refine_postprocess_rule(raw_intent)
+
+    class _Provider:
+        def transcribe_file(self, audio_path: Path, hotwords: list[str]):  # noqa: ANN001
+            return SimpleNamespace(text="把配置文件打开看一下")
+
+    class _StreamRefiner(BaseTextRefiner):
+        def __init__(self) -> None:
+            super().__init__(prompt_template=cleaned_intent)
+            self.active_preset = "intent"
+            self.postprocess_rule = startup_rule
+
+        @property
+        def provider_name(self) -> str:
+            return "stream-mock"
+
+        def refine(self, text: str) -> str:
+            return "Open the config file"
+
+        def refine_stream(self, text: str):
+            yield "Open "
+            yield "the config file"
+
+    class _Committer:
+        backend_name = "xdotool"
+        target_window_id = None
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def commit(self, text: str) -> SimpleNamespace:
+            self.calls.append(text)
+            return SimpleNamespace(backend="xdotool", committed=True, detail=f"typed:{text}")
+
+    committer = _Committer()
+    refiner = _StreamRefiner()
+    monkeypatch.setattr("recordian.postprocess_pipeline.wav_mono_rms", lambda path: 0.2)
+    monkeypatch.setattr(
+        "recordian.postprocess_pipeline.send_remote_paste_from_args",
+        lambda args, text, *, log=None: {"enabled": False},
+    )
+
+    context = PostprocessPipelineContext(
+        args=argparse.Namespace(
+            refine_preset="intent",
+            config_path=str(config_path),
+            auto_hard_enter=False,
+            debug_diagnostics=False,
+            enable_streaming_refine=False,
+            enable_streaming_commit=True,
+            enable_remote_paste=False,
+        ),
+        audio_path=audio_path,
+        record_backend="ffmpeg-pulse",
+        record_latency_ms=111.0,
+        owner_filter_enabled=False,
+        owner_seen=False,
+        owner_last_score=-1.0,
+        state={"target_window_id": 88},
+        provider=_Provider(),
+        refiner=refiner,
+        committer=committer,
+        auto_lexicon=None,
+        refine_postprocess_rule=startup_rule,
+        normalize_final_text=lambda text: str(text).strip(),
+        resolve_hotwords=lambda: ["本体论", "Recordian"],
+        on_state=state_events.append,
+        on_result=result_events.append,
+        on_error=error_events.append,
+    )
+
+    run_postprocess_pipeline(context)
+
+    assert not error_events
+    assert committer.calls == ["Open the config file"]
+    assert result_events[0]["result"]["text"] == "Open the config file"
+    assert refiner.active_preset == "English"
+    assert refiner.postprocess_rule == "none"
+    assert context.args.refine_preset == "English"
+    assert any(event.get("event") == "refine_stream_chunk" for event in state_events)
+    assert not any(event.get("event") == "refine_triaged_skip" for event in state_events)

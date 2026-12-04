@@ -250,6 +250,7 @@ def build_ptt_hotkey_handlers(
         from .preset_manager import PresetManager
 
         # 优先级：--refine-prompt > --refine-preset > default preset
+        initial_preset: str | None = None
         custom_prompt = getattr(args, "refine_prompt", "")
         if not custom_prompt:
             # 使用 preset
@@ -257,6 +258,7 @@ def build_ptt_hotkey_handlers(
             preset_mgr = PresetManager()
             try:
                 custom_prompt = preset_mgr.load_preset(preset_name)
+                initial_preset = preset_name
                 on_state({"event": "log", "message": f"使用预设: {preset_name}"})
             except FileNotFoundError as e:
                 on_state({"event": "log", "message": f"预设加载失败: {e}"})
@@ -314,6 +316,9 @@ def build_ptt_hotkey_handlers(
                 enable_thinking=getattr(args, "enable_thinking", False),
             )
             on_state({"event": "log", "message": f"使用本地模型: {refiner.model_name}"})
+
+        refiner.active_preset = initial_preset
+        refiner.postprocess_rule = refine_postprocess_rule
 
     if args.warmup:
         on_state({"event": "model_warmup", "status": "starting", "provider": provider.provider_name})

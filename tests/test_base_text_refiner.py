@@ -139,10 +139,36 @@ class TestUpdatePreset:
         original_template = refiner.prompt_template
 
         # 尝试加载不存在的 preset
-        refiner.update_preset("nonexistent_preset_12345")
+        ok = refiner.update_preset("nonexistent_preset_12345")
 
-        # 应该不会崩溃，保持原有模板
+        # 应该不会崩溃，返回 False 并保持原有模板
+        assert ok is False
         assert refiner.prompt_template == original_template
+
+    def test_update_preset_extracts_postprocess_rule_and_tracks_state(self) -> None:
+        """热切换时必须剥离 @postprocess 指令并同步更新 active_preset / postprocess_rule。"""
+        refiner = MockRefiner(prompt_template="initial")
+        assert refiner.active_preset is None
+        assert refiner.postprocess_rule == "none"
+
+        assert refiner.update_preset("intent") is True
+        assert refiner.active_preset == "intent"
+        assert refiner.postprocess_rule == "zh-stutter-lite"
+        assert refiner.prompt_template is not None
+        assert "@postprocess:" not in refiner.prompt_template
+        assert "<待整理口述>" in refiner.prompt_template
+
+        assert refiner.update_preset("English") is True
+        assert refiner.active_preset == "English"
+        assert refiner.postprocess_rule == "none"
+        assert refiner.prompt_template is not None
+        assert "<待翻译口述>" in refiner.prompt_template
+
+        prev_template = refiner.prompt_template
+        assert refiner.update_preset("nonexistent_preset_12345") is False
+        assert refiner.prompt_template == prev_template
+        assert refiner.active_preset == "English"
+        assert refiner.postprocess_rule == "none"
 
 
 class TestBaseRefinerInit:
