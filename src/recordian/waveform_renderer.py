@@ -437,10 +437,6 @@ void main() {
         """检查渲染器是否已初始化完成"""
         return self._ready.is_set()
 
-    def get_init_error(self) -> Exception | None:
-        """获取初始化错误（如果有）"""
-        return self._init_error
-
     def shutdown(self) -> None:
         self._cmd_queue.put(("quit", None))
         self._thread.join(timeout=1.5)

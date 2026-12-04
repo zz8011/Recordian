@@ -1,28 +1,8 @@
 from __future__ import annotations
 
 import json
-import socket
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from .protocol import DEFAULT_REMOTE_PASTE_PORT
-
-
-@dataclass(slots=True)
-class RemotePasteAgentConfig:
-    host: str = "127.0.0.1"
-    token_file: str = ""
-    tls_cert_file: str = ""
-    tls_key_file: str = ""
-    port: int = DEFAULT_REMOTE_PASTE_PORT
-    hostname: str = socket.gethostname()
-    enable_notify: bool = True
-    notify_backend: str = "auto"
-    paste_delay_ms: int = 100
-    log_level: str = "INFO"
-    log_file: str = ""
-    commit_backend: str = "auto"
 
 
 def load_agent_config(path: Path) -> dict[str, Any]:

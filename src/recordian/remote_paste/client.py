@@ -5,7 +5,7 @@ import logging
 import socket
 import ssl
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -383,7 +383,3 @@ def _log_message(log: Any | None, message: str) -> None:
         log(message)
         return
     logger.info(message)
-
-
-def result_as_dict(result: RemotePasteResult) -> dict[str, Any]:
-    return asdict(result)

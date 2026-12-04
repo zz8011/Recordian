@@ -5,7 +5,6 @@ import requests
 from recordian import semif_judge
 from recordian.semif_judge import (
     SemIfClient,
-    choose_continuation,
     interpret_choice,
     trim_new_piece,
 )
@@ -76,7 +75,6 @@ def test_trim_new_piece_does_not_drop_or_connect() -> None:
             return None
 
     assert trim_new_piece("现在可以", "流逝") == "流逝"
-    assert choose_continuation("现在可以", "流逝", "流式", session=_Session()) is None
 
 
 def test_disabled_or_blank_endpoint_does_not_post() -> None:

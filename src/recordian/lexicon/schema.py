@@ -81,14 +81,6 @@ class TypedContextualAlias:
     scopes: tuple[str, ...] = ()
     classification: str = "internal"
 
-    def to_legacy_dict(self) -> dict[str, str]:
-        return {
-            "heard": self.heard,
-            "word": self.word,
-            "meaning": self.meaning,
-            "kind": self.kind,
-        }
-
 
 def parse_heard_as(raw_items: Any) -> tuple[HeardAsRule, ...]:
     rules: list[HeardAsRule] = []

@@ -133,8 +133,3 @@ def play_sound(
             pass
 
     return _play_with_external_player(path)
-
-
-def play_beep(custom_path: str | Path | None = None) -> bool:
-    """Backward-compat helper for old callers."""
-    return play_sound(cue="on", custom_path=custom_path)

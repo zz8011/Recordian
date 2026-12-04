@@ -1422,19 +1422,6 @@ def _run_command(cmd: list[str]) -> None:
         raise CommitError(f"command failed: {exc}") from exc
 
 
-def _is_ibus_running() -> bool:
-    """Check if ibus-daemon is running."""
-    try:
-        result = subprocess.run(
-            ["pgrep", "-x", "ibus-daemon"],
-            capture_output=True,
-            check=False,
-        )
-        return result.returncode == 0
-    except FileNotFoundError:
-        return False
-
-
 def _resolve_paste_shortcut() -> str:
     """Resolve the paste shortcut from environment variable or use default.
 

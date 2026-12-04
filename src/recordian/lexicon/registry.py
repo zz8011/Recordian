@@ -55,12 +55,6 @@ class Tier2Lexicon:
     contextual_aliases: tuple[TypedContextualAlias, ...]
     entries_by_term: dict[str, LexiconEntry]
 
-    def legacy_hotword_list(self) -> list[str]:
-        """Flat list compatible with legacy ``hotwords`` callers (replacements + terms)."""
-        out = [f"{src}→{dst}" for src, dst in self.exact_replacements]
-        out.extend(self.terms)
-        return out
-
 
 @dataclass(slots=True)
 class _CachedFile:

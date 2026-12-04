@@ -461,16 +461,23 @@ def test_toggle_voice_wake_sends_notification(tmp_path: Path, monkeypatch) -> No
     assert "Recordian: 已开启语音唤醒" in notify_calls[0][1]
 
 
-def test_sound_path_fields_use_file_chooser() -> None:
-    """R8: 音效路径字段应有文件选择器"""
+def test_tray_settings_forwards_to_native_settings_and_loads_defaults(monkeypatch) -> None:
+    """R8: tray_settings compat entrypoint forwards to native_settings and preserves sound defaults."""
+    import sys
 
-    from recordian.tray_settings import open_settings_gtk
+    from recordian.tray_settings import load_hotkey_default_config, open_settings_gtk
 
-    source = inspect.getsource(open_settings_gtk)
-    # 验证代码中有 FileChooserButton
-    assert "FileChooserButton" in source
-    assert "sound_on_path" in source
-    assert "sound_off_path" in source
+    calls: list[tuple[object, dict[str, object], str]] = []
+    fake_native = SimpleNamespace(
+        open_settings_gtk=lambda app, *, current, page="preferences", **_kw: calls.append((app, current, page))
+    )
+    monkeypatch.setitem(sys.modules, "recordian.native_settings", fake_native)
+    sentinel_app = object()
+    open_settings_gtk(sentinel_app, current={"hotkey": "<ctrl_r>"}, page="wake")
+    assert calls == [(sentinel_app, {"hotkey": "<ctrl_r>"}, "wake")]
+    defaults = load_hotkey_default_config(include_sound_defaults=True)
+    assert "sound_on_path" in defaults
+    assert "sound_off_path" in defaults
 
 
 def test_status_summary_shows_state_not_transcript() -> None:

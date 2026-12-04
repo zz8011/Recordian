@@ -163,8 +163,3 @@ def scope_match_strength(entry_scopes: Sequence[str], hints: set[str]) -> int:
             if h_clean.startswith(es_clean + "/"):
                 best = max(best, 1)
     return best
-
-
-def scope_matches_any(entry_scopes: Sequence[str], hints: set[str]) -> bool:
-    """Return True if any entry scope matches or overlaps a hinted scope."""
-    return scope_match_strength(entry_scopes, hints) > 0

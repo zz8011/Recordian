@@ -27,9 +27,6 @@ from recordian.tray_menu import (
     build_appindicator_menu,
     collect_recent_runtime_rows,
     get_logo_path,
-    list_tray_refine_presets,
-    refresh_appindicator_preset_submenu,
-    sync_appindicator_preset_submenu,
     update_tray_menu,
 )
 from recordian.tray_settings import load_hotkey_default_config
@@ -685,10 +682,6 @@ class TrayApp:
 
             self._update_tray_menu()
 
-    def toggle_quick_mode(self, enabled: bool) -> None:
-        """兼容旧调用；快速模式开启时会关闭文本精炼。"""
-        self.toggle_text_refine(not enabled)
-
     def toggle_voice_wake(self, enabled: bool) -> None:
         """切换语音唤醒模式"""
         with self._toggle_lock:
@@ -699,31 +692,6 @@ class TrayApp:
             effect, restarted, _ = save_config_changes(
                 self.config_path,
                 {"enable_voice_wake": enabled},
-                apply_now=True,
-                restart_callback=lambda: self.root.after(0, self.backend.restart),
-            )
-            self._invalidate_config_cache()
-            self.events.put({"event": "log", "message": f"{mode_text}（{effect_label(effect)}）"})
-
-            try:
-                from .linux_notify import notify
-
-                notify(effect_status_message(effect, restarted=restarted), title=f"Recordian: {mode_text}")
-            except Exception:
-                pass
-
-            self._update_tray_menu()
-
-    def toggle_auto_hard_enter(self, enabled: bool) -> None:
-        """切换自动硬回车"""
-        with self._toggle_lock:
-            current = self._get_cached_config()
-            if current.get("auto_hard_enter") == enabled:
-                return
-            mode_text = "已开启自动硬回车" if enabled else "已关闭自动硬回车"
-            effect, restarted, _ = save_config_changes(
-                self.config_path,
-                {"auto_hard_enter": bool(enabled)},
                 apply_now=True,
                 restart_callback=lambda: self.root.after(0, self.backend.restart),
             )
@@ -1052,15 +1020,6 @@ class TrayApp:
 
     def _update_tray_menu(self) -> None:
         update_tray_menu(self)
-
-    def _list_tray_refine_presets(self) -> list[str]:
-        return list_tray_refine_presets()
-
-    def _refresh_appindicator_preset_submenu(self) -> None:
-        refresh_appindicator_preset_submenu(self, getattr(self, "_gtk", None))
-
-    def _sync_appindicator_preset_submenu(self) -> None:
-        sync_appindicator_preset_submenu(self)
 
     def quit(self) -> None:
         # 主动退出：取消待执行的后端自动重启，避免退出后又拉起后端

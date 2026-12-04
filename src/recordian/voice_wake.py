@@ -58,36 +58,6 @@ def verify_model_integrity(model_path: Path) -> bool:
         return False
 
 
-def validate_config_path(config_value: str, allowed_base: Path, allowed_suffixes: set[str]) -> Path:
-    """Validate configuration file paths to prevent path traversal attacks.
-
-    Args:
-        config_value: Path string from configuration
-        allowed_base: Base directory that paths must be within
-        allowed_suffixes: Set of allowed file extensions (e.g., {'.onnx', '.txt'})
-
-    Returns:
-        Validated and resolved Path object
-
-    Raises:
-        ValueError: If path is outside allowed base or has disallowed suffix
-    """
-    path = Path(config_value).expanduser()
-    resolved = path.resolve()
-
-    # Check if path is within allowed base directory
-    try:
-        resolved.relative_to(allowed_base.resolve())
-    except ValueError:
-        raise ValueError(f"路径不在允许的目录内: {config_value}") from None
-
-    # Check file extension
-    if resolved.suffix not in allowed_suffixes:
-        raise ValueError(f"不允许的文件类型: {resolved.suffix}")
-
-    return resolved
-
-
 @dataclass(slots=True)
 class WakeModelConfig:
     encoder: str
