@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" width="144" height="144" alt="Recordian Logo"/>
+<img src="assets/logo.svg" width="144" height="144" alt="Recordian Logo"/>
 
 # Recordian
 

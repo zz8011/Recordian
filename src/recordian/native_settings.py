@@ -39,7 +39,7 @@ PAGES = [
 
 
 def _build_brand_mark(window, size: int = 36):
-    """Render the official rounded-square Recordian logo at the window's HiDPI scale."""
+    """Render the official Recordian vector logo at the window's HiDPI scale."""
     scale = max(1, int(window.get_scale_factor() or 1))
     px = size * scale
     pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(SETTINGS_BRAND_ICON), px, px, True)

@@ -58,16 +58,23 @@ def test_tray_redraws_only_when_visual_group_changes(monkeypatch):
     ]
 
 
-def test_settings_panel_uses_official_rounded_tile_logo_and_wayland_app_id():
+def test_settings_panel_uses_official_vector_logo_and_wayland_app_id():
     ui_assets = Path(tray_menu.__file__).parent / "ui_assets"
     brand_svg = ui_assets / "recordian-app.svg"
     window_png = ui_assets / "recordian-app-64.png"
     assert brand_svg.is_file()
     assert window_png.is_file()
+    assert not (ui_assets / "recordian-mark-golden.svg").exists()
 
     svg_text = brand_svg.read_text(encoding="utf-8")
-    assert "#222127" in svg_text
-    assert "#E9A3BF" in svg_text
+    assert "#e83e8b" in svg_text
+    assert "#9845e4" in svg_text
+    assert 'mask="url(#bubble-cutout)"' in svg_text
+    assert '<g id="background">' not in svg_text
+
+    repo_root_svg = Path(__file__).resolve().parent.parent / "assets" / "logo.svg"
+    if repo_root_svg.is_file():
+        assert svg_text == repo_root_svg.read_text(encoding="utf-8")
 
     src_root = Path(tray_menu.__file__).parent
     native_settings_src = (src_root / "native_settings.py").read_text(encoding="utf-8")

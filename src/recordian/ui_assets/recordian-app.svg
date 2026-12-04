@@ -1,1 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect x="4.0" y="4.0" width="56.0" height="56.0" rx="10.24" fill="#222127"/><g transform="translate(15.04 11.52) scale(0.16)" fill="none" stroke="#E9A3BF" stroke-width="30.216701120" stroke-linecap="round" stroke-linejoin="round"><path d="M 15.108350560 240.891649440 V 35.108350560 Q 15.108350560 15.108350560 35.108350560 15.108350560 H 132.891649440 A 64.000000000 64.000000000 0 0 1 164.891649440 134.533976402"/><path d="M 15.108350560 112 C 53 112 67 143 94 166 L 196.891649440 240.891649440"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="body-gradient" x1="24" y1="512" x2="768" y2="512" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e83e8b"/>
+      <stop offset="0.48" stop-color="#c43eb5"/>
+      <stop offset="1" stop-color="#9845e4"/>
+    </linearGradient>
+    <linearGradient id="upper-rim-gradient" x1="24" y1="256" x2="640" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e63d8c"/>
+      <stop offset="1" stop-color="#e58bdd"/>
+    </linearGradient>
+    <linearGradient id="bowl-gradient" x1="176" y1="384" x2="715" y2="384" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#c43bb0"/>
+      <stop offset="1" stop-color="#c66bea"/>
+    </linearGradient>
+    <linearGradient id="outer-arc-gradient" x1="864" y1="184" x2="864" y2="704" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e77bdd"/>
+      <stop offset="0.48" stop-color="#c45ce8"/>
+      <stop offset="1" stop-color="#9845e4"/>
+    </linearGradient>
+    <mask id="bubble-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#fff"/>
+      <path fill="#000" d="M370 231C478 231 563 310 563 415 563 508 488 580 384 590 374 591 368 594 360 598L280 642C268 649 256 644 260 630L270 586C273 574 268 568 258 562 208 530 174 476 174 415 174 314 260 231 370 231Z"/>
+    </mask>
+  </defs>
+  <g id="r-body" mask="url(#bubble-cutout)">
+    <g id="main-body">
+      <path fill="url(#body-gradient)" d="M186 85H384C570 85 715 230 715 410 715 490 688 560 640 618 616 646 620 680 646 706L740 800C778 838 778 888 742 920 708 950 660 944 628 912L480 764C428 716 360 720 310 764L160 912C120 954 70 944 42 910 30 896 24 878 24 858V246C24 158 96 85 186 85Z"/>
+    </g>
+    <g id="upper-rim">
+      <path fill="url(#upper-rim-gradient)" d="M186 85H384C470 85 548 116 608 170 560 142 512 130 460 130 320 130 200 230 176 370 174 380 174 392 174 404V246C174 158 222 85 186 85Z"/>
+    </g>
+    <g id="inner-bowl">
+      <path fill="url(#bowl-gradient)" d="M176 370C200 230 320 130 460 130 512 130 560 142 608 170 670 230 715 314 715 410 715 490 688 560 640 618 666 560 666 500 648 440 620 340 540 264 440 244 320 210 200 264 176 370Z"/>
+    </g>
+    <g id="outer-arc">
+      <path fill="url(#outer-arc-gradient)" d="M440 244C540 264 620 340 648 440 666 500 666 560 640 618 688 560 715 490 715 410 715 314 670 230 608 170 560 142 512 130 460 130 512 130 560 142 608 170 672 230 704 310 704 404 704 480 680 550 640 618 666 560 666 500 648 440 620 340 540 264 440 244Z"/>
+    </g>
+  </g>
+  <g id="middle-sound-wave">
+    <path fill="url(#outer-arc-gradient)" d="M768 314C756 296 760 276 778 268 796 260 816 266 826 284 886 390 888 520 832 624 822 642 802 644 784 634 764 624 756 604 766 584 808 504 810 410 768 314Z"/>
+  </g>
+  <g id="outer-sound-wave">
+    <path fill="url(#outer-arc-gradient)" d="M868 238C856 220 864 198 882 188 900 178 922 184 932 202 1020 350 1020 550 932 698 922 716 900 722 882 712 864 702 858 680 868 662 942 536 942 370 868 238Z"/>
+  </g>
+</svg>
