@@ -412,3 +412,14 @@ def test_clock_hour_minute_and_month_day_forms() -> None:
     assert format_spoken_text("下午三点半") == "下午3点半"
     assert format_spoken_text("二〇二六年九月二十四日") == "2026年9月24日"
     assert format_spoken_text("编号零零一二") == "编号0012"
+
+
+def test_adjacent_percent_and_decimal_remain_idempotent() -> None:
+    for sample in (
+        "一百二十三百分之五十",
+        "三点五百分之五十",
+        "百分之35一百二十三",
+        "```a\nb``` `我有25个文件`",
+    ):
+        once = format_spoken_text(sample)
+        assert format_spoken_text(once) == once, sample

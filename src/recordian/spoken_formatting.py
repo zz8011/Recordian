@@ -50,10 +50,9 @@ from __future__ import annotations
 import re
 
 from .hotword_corrector import (
-    _BACKTICK_RE,
+    _CODE_FENCE_OR_BACKTICK_RE,
     _CODE_RE,
     _EMAIL_RE,
-    _FENCE_RE,
     _LATIN_NUM_RE,
     _URL_RE,
     _overlaps,
@@ -64,7 +63,7 @@ def _literal_spans(text: str) -> list[tuple[int, int]]:
     """Code, fences, and emails. Scheme URLs are handled separately so a
     spoken host dot is not frozen inside the whole URL."""
     spans: list[tuple[int, int]] = []
-    for pattern in (_FENCE_RE, _BACKTICK_RE, _EMAIL_RE, _CODE_RE):
+    for pattern in (_CODE_FENCE_OR_BACKTICK_RE, _EMAIL_RE, _CODE_RE):
         spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
     return spans
 
@@ -77,7 +76,7 @@ def _formatting_protected_spans(text: str) -> list[tuple[int, int]]:
     *not* protected here — converting them is this module's job.
     """
     spans: list[tuple[int, int]] = []
-    for pattern in (_FENCE_RE, _BACKTICK_RE, _URL_RE, _EMAIL_RE, _CODE_RE):
+    for pattern in (_CODE_FENCE_OR_BACKTICK_RE, _URL_RE, _EMAIL_RE, _CODE_RE):
         spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
     return spans
 
@@ -108,13 +107,13 @@ _DIGIT_RE = re.compile(rf"[{_DIGIT}]+")
 _POS_DIGIT_RE = re.compile(rf"[{_POS_DIGIT}]+")
 # Chinese mobile numbers are identifiers, including when surrounded by prose.
 # Claim only complete 11-digit runs with a valid 1[3-9] prefix.
-_MOBILE_RE = re.compile(rf"(?<![{_NUMRUN}幺0-9])([{_POS_DIGIT}]{{11}})(?![{_NUMRUN}幺0-9])")
+_MOBILE_RE = re.compile(rf"(?<![{_NUMRUN}幺A-Za-z0-9%])([{_POS_DIGIT}]{{11}})(?![{_NUMRUN}幺A-Za-z0-9])")
 _OCTET = rf"(?:[0-9]{{1,3}}|[{_POS_DIGIT}]{{1,3}}|[{_DIGIT}十百]{{2,6}})"
 _IP_RE = re.compile(
-    rf"(?<![{_NUMRUN}A-Za-z0-9.])({_OCTET})\s*点\s*({_OCTET})\s*点\s*({_OCTET})\s*点\s*({_OCTET})(?![{_NUMRUN}A-Za-z0-9])"
+    rf"(?<![{_NUMRUN}A-Za-z0-9.%])({_OCTET})\s*点\s*({_OCTET})\s*点\s*({_OCTET})\s*点\s*({_OCTET})(?![{_NUMRUN}A-Za-z0-9])"
 )
 _DATE_RE = re.compile(
-    rf"(?<![{_NUMRUN}])([{_DIGIT}]{{4}})年([{_NUMRUN}]{{1,3}})月([{_NUMRUN}]{{1,3}})(日|号)(?![{_NUMRUN}])"
+    rf"(?<![{_NUMRUN}A-Za-z0-9%])([{_DIGIT}]{{4}})年([{_NUMRUN}]{{1,3}})月([{_NUMRUN}]{{1,3}})(日|号)(?![{_NUMRUN}A-Za-z0-9])"
 )
 _TLDS = (
     "com",
@@ -140,7 +139,9 @@ _URL_DOT_RE = re.compile(
     r"(?<![A-Za-z0-9.])(www|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)"
     r"((?:\s*点\s*[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)"
 )
-_DECIMAL_RE = re.compile(rf"(?<![{_NUMRUN}.点])([{_NUMRUN}]{{1,9}})点([{_DIGIT}]{{1,6}})(?![{_NUMRUN}.点])")
+_DECIMAL_RE = re.compile(
+    rf"(?<![{_NUMRUN}A-Za-z0-9.%点])([{_NUMRUN}]{{1,9}})点([{_DIGIT}]{{1,6}})(?![{_NUMRUN}A-Za-z0-9.点])"
+)
 # Explicit number markers. Shared as the single source of truth with
 # realtime_asr's raw-tail seam, which used to carry its own shorter list and
 # therefore missed 手机号/电话/数字.
@@ -205,26 +206,26 @@ _PERCENT_RE = re.compile(
     rf"百分之\s*(?:([0-9]+(?:\.[0-9]+)?)|([{_NUMRUN}]{{1,9}})点([{_DIGIT}]{{1,6}})|([{_NUMRUN}]{{1,9}}))"
 )
 # 三点半 / 一点钟. 一点建议 has neither 半 nor 钟.
-_TIME_RE = re.compile(rf"(?<![{_NUMRUN}])([{_NUMRUN}]{{1,6}})点(半|钟)")
+_TIME_RE = re.compile(rf"(?<![{_NUMRUN}A-Za-z0-9%])([{_NUMRUN}]{{1,6}})点(半|钟)")
 # HH点MM分. A one-character minute needs an explicit daypart (下午三点五分);
 # without it 三点五分 stays the decimal handled by _DECIMAL_RE.
 _DAYPART = "上午|下午|早上|晚上|中午|凌晨|傍晚|半夜|夜里|清晨"
 _TIME_HM_RE = re.compile(
-    rf"(?<![{_NUMRUN}])({_DAYPART})?([{_NUMRUN}]{{1,6}})点"
-    rf"([{_DIGIT}十]{{1,3}})分(?![{_NUMRUN}钟])"
+    rf"(?<![{_NUMRUN}A-Za-z0-9%])({_DAYPART})?([{_NUMRUN}]{{1,6}})点"
+    rf"([{_DIGIT}十]{{1,3}})分(?![{_NUMRUN}A-Za-z0-9钟])"
 )
 # 九月二十四号 / 九月二十四日 without a year. The year form runs first and
 # the 年 lookbehind keeps a full date from being half-claimed.
 _MONTH_DAY_RE = re.compile(
-    rf"(?<![{_NUMRUN}年])([{_NUMRUN}]{{1,3}})月([{_NUMRUN}]{{1,3}})(日|号)"
-    rf"(?![{_NUMRUN}])"
+    rf"(?<![{_NUMRUN}A-Za-z0-9%年])([{_NUMRUN}]{{1,3}})月([{_NUMRUN}]{{1,3}})(日|号)"
+    rf"(?![{_NUMRUN}A-Za-z0-9])"
 )
 _CARDINAL_RE = re.compile(rf"(?<![{_NUMRUN}第.点])([{_NUMRUN}]{{2,9}})(?![{_NUMRUN}点])")
 # An unmarked positional run must be token-final (not glued to a following
 # CJK character: 三五成群, 五四运动); a two-digit run also needs a non-CJK
 # boundary on the left (纪念五四 / 他说三五 are not codes).
 _POSITIONAL_RE = re.compile(
-    rf"(?<![{_NUMRUN}A-Za-z0-9.点幺])([{_POS_DIGIT}]{{2,}})(?![{_NUMRUN}A-Za-z0-9.点\u4e00-\u9fff])"
+    rf"(?<![{_NUMRUN}A-Za-z0-9%.点幺])([{_POS_DIGIT}]{{2,}})(?![{_NUMRUN}A-Za-z0-9.点\u4e00-\u9fff])"
 )
 # Some ASR backends already emit Arabic quantities. Rewrite only short prose
 # values after the spoken-number pass; 11-digit phones and other long IDs are
@@ -426,7 +427,7 @@ def _marker_number_text(token: str) -> str | None:
 
 
 _STANDALONE_RE = re.compile(
-    rf"(?<![{_NUMRUN}A-Za-z0-9\u4e00-\u9fff])([{_DIGIT}]|十)"
+    rf"(?<![{_NUMRUN}A-Za-z0-9%\u4e00-\u9fff])([{_DIGIT}]|十)"
     rf"(?![{_NUMRUN}A-Za-z0-9\u4e00-\u9fff])"
 )
 _SCHEME_URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
@@ -527,11 +528,19 @@ def _restore_prose_ascii_numbers(text: str) -> str:
     return text
 
 
-def _touches_cjk(text: str, start: int, end: int) -> bool:
-    """A cardinal beside Chinese text is prose, not a standalone number."""
-    return (start > 0 and "\u4e00" <= text[start - 1] <= "\u9fff") or (
-        end < len(text) and "\u4e00" <= text[end] <= "\u9fff"
-    )
+def _is_word_boundary_char(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff" or (ch.isascii() and ch.isalnum())
+
+
+def _touches_word_context(text: str, start: int, end: int) -> bool:
+    """A cardinal beside Chinese text, ASCII alphanumeric, or leading '%' is glued context."""
+    if start > 0:
+        left = text[start - 1]
+        if left == "%" or _is_word_boundary_char(left):
+            return True
+    if end < len(text) and _is_word_boundary_char(text[end]):
+        return True
+    return False
 
 
 def _rewrite_scheme_host(url: str) -> str:
@@ -706,7 +715,7 @@ def format_spoken_text(text: str) -> str:
         claim(match.start(), match.end(), f"{whole}.{_digits_to_ascii(match.group(2))}")
 
     for match in _CARDINAL_RE.finditer(source):
-        if _touches_cjk(source, match.start(1), match.end(1)):
+        if _touches_word_context(source, match.start(1), match.end(1)):
             continue
         value = _parse_cardinal(match.group(1))
         if value is None:

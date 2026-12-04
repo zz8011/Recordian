@@ -49,9 +49,13 @@ def endpoint_locality(endpoint: str | None) -> str:
     except ValueError:
         return "external"
 
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return "external"
     if ip.is_loopback:
         return "local"
-    if ip.is_private or ip.is_link_local or (isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_NET):
+    if ip.is_private or (isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_NET):
         return "lan_or_tailnet"
     return "external"
 

@@ -371,3 +371,14 @@ def test_hotword_and_pinyin_hotpath_speed_budget() -> None:
         ambiguous_pinyin_span(txt, hws)
     per_call_ms = (time.perf_counter() - t0) * 1000 / n
     assert per_call_ms < 2.0, f"Combined hotpath too slow: {per_call_ms:.3f} ms/call"
+
+
+def test_fenced_block_followed_by_inline_backticks_stays_protected() -> None:
+    text = "```python\ncodex_cli = 123\n``` `recodian open claw`"
+    corrected, changes = correct_hotwords(
+        text,
+        ["Codex", "OpenClaw", "Recordian"],
+        replacements=[("recodian", "Recordian"), ("open claw", "OpenClaw")],
+    )
+    assert corrected == text
+    assert changes == []

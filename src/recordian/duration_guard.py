@@ -26,6 +26,8 @@ away from the server budget via user configuration.
 
 from __future__ import annotations
 
+import math
+
 # Mirrors server/confucius_streaming_server.py DEFAULT_MAX_SESSION_SECONDS.
 CONFUCIUS_SERVER_SESSION_BUDGET_S = 30.0
 
@@ -111,7 +113,10 @@ class AdaptiveSilenceMeter:
 
     def observe(self, rms: float) -> bool:
         """Feed one piece's RMS; return True when the piece is silence."""
-        value = max(0.0, float(rms))
+        raw = float(rms)
+        if not math.isfinite(raw):
+            return False
+        value = max(0.0, raw)
         if self._floor is None:
             # First piece seeds the floor; it is never classified silence
             # on its own evidence (a turn starting mid-speech must not be
@@ -148,6 +153,6 @@ def clamp_oneshot_duration_s(asr_provider: str, duration_s: float | None) -> flo
     """
     if asr_provider != _CONFUCIUS_PROVIDER_NAME:
         return duration_s
-    if duration_s is None or duration_s > CONFUCIUS_RECORDING_LIMIT_S:
+    if duration_s is None or not math.isfinite(duration_s) or duration_s > CONFUCIUS_RECORDING_LIMIT_S:
         return CONFUCIUS_RECORDING_LIMIT_S
     return duration_s

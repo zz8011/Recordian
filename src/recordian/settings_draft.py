@@ -22,6 +22,8 @@ CSV_FIELDS = {"wake_prefix", "wake_name"}
 
 def _parse_number(key, raw):
     """Use the same numeric grammar for validation and persistence."""
+    if isinstance(raw, bool):
+        raise ValueError("请输入有效数值")
     if key in INTEGERS:
         try:
             value = Decimal(str(raw))

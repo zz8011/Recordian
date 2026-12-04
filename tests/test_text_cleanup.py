@@ -105,3 +105,12 @@ def test_final_text_markers_runs_and_measures_unaffected() -> None:
     assert _normalize_final_text("我有三个文件") == "我有三个文件"
     assert _normalize_final_text("等待十秒") == "等待十秒"
     assert _normalize_final_text("五十") == "50"
+
+
+def test_dedupe_tripled_tail_and_fence_backtick_idempotent() -> None:
+    from recordian.text_cleanup import _dedupe_repeats
+
+    for sample in ("好的好的好的", "测试一下好的好的好的好的", "```a\nb``` `好的好的`"):
+        once = _dedupe_repeats(sample)
+        assert _dedupe_repeats(once) == once, sample
+    assert _dedupe_repeats("```a\nb``` `好的好的`") == "```a\nb``` `好的好的`"
