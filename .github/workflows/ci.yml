@@ -43,6 +43,10 @@ jobs:
         ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
         echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+    - name: Run protocol invariants & TLA+ state-machine regression gates
+      run: |
+        pytest tests/test_repo_invariants.py tests/test_tla_state_machine_regressions.py -q
+
     - name: Run tests with pytest
       run: |
         pytest -n auto --cov=src/recordian --cov-report=xml --cov-report=term

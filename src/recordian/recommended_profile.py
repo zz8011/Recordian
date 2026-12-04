@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse
 
+from recordian.protocol_constants import DICTATION_BUSY_STATUSES  # noqa: F401
+
 CONFUCIUS_LOCAL_WS_ENDPOINT = "ws://127.0.0.1:8321/asr_stream_api_v1"
 CONFUCIUS_WS_PATH = "/asr_stream_api_v1"
 
@@ -105,10 +107,6 @@ CONFUCIUS_STOCK_MIGRATION_NOTICE = "旧的默认识别地址已换成流式 Conf
 SAVE_EFFECT_INTRO = "点「保存并生效」写入并让设置生效。点「取消」放弃还没保存的修改。"
 
 BUSY_SAVE_MESSAGE = "请先结束当前听写，再保存设置"
-
-# recording/processing are live dictation. busy is the next trigger arriving
-# while the previous utterance is still being committed.
-DICTATION_BUSY_STATUSES = frozenset({"recording", "processing", "busy"})
 
 _HOTKEY_PARTS = re.compile(r"<([^>]+)>")
 _KEY_NAMES = {

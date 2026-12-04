@@ -26,9 +26,10 @@ from typing import Any
 
 from .claude_code_adapter import ClaudeCodeAdapter
 from .linux_commit import CommitResult
+from .protocol_constants import AGENT_REJECT_OUTCOMES, TERMINAL_TASK_STATUSES
 
 MAX_TEXT = 60000
-TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
+TERMINAL = set(TERMINAL_TASK_STATUSES)
 
 
 def private_json(path: Path, value: Any) -> None:
@@ -694,7 +695,7 @@ class AgentHub:
                 self.notice = "Agent 已关闭，这段录音没有发送；可在面板查看识别文字"
                 return
             outcome = (result.get("commit") or {}).get("outcome", "")
-            if failed or outcome in {"uncertain", "stale", "cancelled", "suppressed"}:
+            if failed or outcome in AGENT_REJECT_OUTCOMES:
                 self.notice = "这段录音未完整识别，没有提交给 Agent，请重新录音"
                 return
             if not self.preview.strip():

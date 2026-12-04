@@ -130,12 +130,14 @@ class ControlServer:
 
 
 def send_action(action: str, *, path=None) -> str:
+    from recordian.protocol_constants import DAEMON_STATUSES
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         client.connect(str(path or socket_path()))
         client.sendall((action + "\n").encode("ascii"))
         reply = client.recv(256).decode().strip()
-        allowed = {"idle", "recording", "transcribing", "stopped"} if action == "status" else {"ok", "ready"}
+        allowed = DAEMON_STATUSES if action == "status" else {"ok", "ready"}
         if reply not in allowed:
             raise RuntimeError(reply or "No acknowledgement; action outcome unknown")
         return reply

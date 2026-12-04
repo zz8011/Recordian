@@ -30,6 +30,7 @@ from typing import Any
 
 from . import duration_guard as guard
 from .linux_dictate import MonitorOverflowError
+from .protocol_constants import CONTINUOUS_INCOMPLETE_OUTCOMES
 from .realtime_asr import _pcm_rms, _split_held_tail
 
 _HISTORY_CHARS = 262144
@@ -154,7 +155,7 @@ def run_continuous_dictation(
     def _fail(reason: str, *, outcome: str) -> None:
         nonlocal failed, asr, corrector
         failed = True
-        if cancel_event.is_set() and outcome not in {"stale", "uncertain"}:
+        if cancel_event.is_set() and outcome not in CONTINUOUS_INCOMPLETE_OUTCOMES:
             # A controller cancel (deadline/exit) outranks local non-terminal
             # failure classifications, but never downgrades "stale" or
             # "uncertain" — an uncertain commit may already have written text
@@ -169,8 +170,8 @@ def run_continuous_dictation(
             "committed": prefix_kept,
             "detail": reason if not prefix_kept else f"continuous_prefix_kept;{reason}",
             "outcome": outcome,
-            "incomplete": outcome in {"stale", "uncertain"},
-            "recovery_text": recovery_text if outcome in {"stale", "uncertain"} else "",
+            "incomplete": outcome in CONTINUOUS_INCOMPLETE_OUTCOMES,
+            "recovery_text": recovery_text if outcome in CONTINUOUS_INCOMPLETE_OUTCOMES else "",
             "segments_committed": int(getattr(worker, "segments_committed", 0) or 0),
         }
         if outcome == "stale":
@@ -445,7 +446,7 @@ def run_continuous_dictation(
                 # session and lands via the one final CommitSession.
                 commit_segments = False
                 return _buffer_piece(canonical)
-            if outcome not in {"stale", "uncertain"}:
+            if outcome not in CONTINUOUS_INCOMPLETE_OUTCOMES:
                 outcome = "uncertain"
             _fail(f"segment_commit_{outcome}", outcome=outcome)
             return False
@@ -587,7 +588,7 @@ def run_continuous_dictation(
         committed = bool(getattr(result, "committed", False))
         outcome = str(getattr(result, "outcome", "") or ("committed" if committed else "uncertain"))
         if not committed:
-            if outcome not in {"stale", "uncertain"}:
+            if outcome not in CONTINUOUS_INCOMPLETE_OUTCOMES:
                 outcome = "uncertain"
             _fail(f"final_commit_{outcome}", outcome=outcome)
             return False

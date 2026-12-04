@@ -15,6 +15,7 @@ from recordian.agent_response_overlay import AgentResponseOverlay
 from recordian.audio_feedback import play_sound
 from recordian.backend_manager import BackendManager
 from recordian.config import ConfigManager
+from recordian.protocol_constants import INCOMPLETE_UI_OUTCOMES
 from recordian.runtime_config import normalize_runtime_config
 from recordian.setting_effects import effect_label, effect_status_message
 from recordian.tray_context_editor import open_context_editor
@@ -432,7 +433,7 @@ class TrayApp:
                 # fallback suppression protections are unchanged.
                 outcome = str(commit_info.get("outcome", ""))
                 turn_lost = (
-                    outcome in {"uncertain", "stale", "suppressed"}
+                    outcome in INCOMPLETE_UI_OUTCOMES
                     or "suppressed" in observation.asr_path
                     or "suppressed" in commit_detail
                 )

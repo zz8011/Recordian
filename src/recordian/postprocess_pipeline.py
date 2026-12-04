@@ -21,6 +21,7 @@ from .linux_commit import (
     resolve_streaming_committer,
     send_hard_enter,
 )
+from .protocol_constants import FALLBACK_SUPPRESSING_OUTCOMES
 from .providers import provider_supports_file_streaming, provider_supports_realtime
 from .refine_capture import append_refine_sample, resolve_refine_capture_path
 from .remote_paste.client import resolve_remote_paste_routing, send_remote_paste_from_args
@@ -76,7 +77,7 @@ def _observe_auto_lexicon(
 # sensitive / lost reply) — plain CommitText or clipboard fallbacks would
 # clobber the user's composition or write into a new focus. Anything not
 # listed here (committed / released_for_refine / no_composition) may commit.
-_FALLBACK_SUPPRESSING_OUTCOMES = frozenset({"stale", "uncertain", "cancelled", "suppressed"})
+_FALLBACK_SUPPRESSING_OUTCOMES = FALLBACK_SUPPRESSING_OUTCOMES
 
 
 def _commit_suppresses_fallback(
