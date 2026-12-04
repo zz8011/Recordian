@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 # ASCII runs may join words with spaces so multiword hotwords ("vibe
@@ -31,6 +34,8 @@ _ASCII_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+)*")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*")
 _CJK_RUN_RE = re.compile(r"[一-鿿]+")
 _CJK_CHAR_RE = re.compile(r"^[一-鿿]+$")
+_VARIANT_RE = re.compile(r"[\s._-]+")
+_VARIANT_TRANS = str.maketrans("", "", " \t\n\r\f\v._-")
 
 # Conservative boundaries for what we consider a correctable hotword.
 _MIN_TERM_LEN = 2
@@ -51,18 +56,60 @@ _NEGATION_RE = re.compile(
     r"(?:不要|不是|没有|不可以|不会|不能|并未|并不|别|不|没)\s*"
     r"([A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+)*|[一-鿿]{1,8})"
 )
+_BATCH_PROTECTED_DELIMS = frozenset("`_(:/.@ \t\r\n")
 
 
 def _overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
     return any(start < stop and begin < end for begin, stop in spans)
 
 
+def _overlaps_sorted(start: int, end: int, spans: list[tuple[int, int]], starts: list[int]) -> bool:
+    if not spans or start >= end:
+        return False
+    idx = bisect_right(starts, end - 1) - 1
+    if idx < 0:
+        return False
+    return spans[idx][1] > start
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if len(spans) <= 1:
+        return spans
+    spans.sort()
+    merged: list[tuple[int, int]] = [spans[0]]
+    for begin, stop in spans[1:]:
+        prev_b, prev_s = merged[-1]
+        if begin <= prev_s:
+            if stop > prev_s:
+                merged[-1] = (prev_b, stop)
+        else:
+            merged.append((begin, stop))
+    return merged
+
+
+def _protected_spans_with_starts(text: str) -> tuple[list[tuple[int, int]], list[int]]:
+    """Return sorted disjoint protected spans paired with their start offsets."""
+    spans: list[tuple[int, int]] = []
+    if "```" in text:
+        spans.extend((m.start(), m.end()) for m in _FENCE_RE.finditer(text))
+    if "`" in text:
+        spans.extend((m.start(), m.end()) for m in _BACKTICK_RE.finditer(text))
+    if "://" in text or (("." in text) and ("w" in text or "W" in text)):
+        spans.extend((m.start(), m.end()) for m in _URL_RE.finditer(text))
+    if "@" in text:
+        spans.extend((m.start(), m.end()) for m in _EMAIL_RE.finditer(text))
+    if "_" in text or "(" in text:
+        spans.extend((m.start(), m.end()) for m in _CODE_RE.finditer(text))
+    spans.extend((m.start(), m.end()) for m in _LATIN_NUM_RE.finditer(text))
+    spans.extend((m.start(), m.end()) for m in _CJK_NUM_RE.finditer(text))
+    spans.extend((m.start(1), m.end(1)) for m in _NEGATION_RE.finditer(text))
+    merged = _merge_spans(spans)
+    return merged, [b for b, _ in merged]
+
+
 def _protected_spans(text: str) -> list[tuple[int, int]]:
     """Ranges that deterministic replacement and pinyin candidates must not touch."""
-    spans: list[tuple[int, int]] = []
-    for pattern in (_FENCE_RE, _BACKTICK_RE, _URL_RE, _EMAIL_RE, _CODE_RE, _LATIN_NUM_RE, _CJK_NUM_RE):
-        spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
-    spans.extend((match.start(1), match.end(1)) for match in _NEGATION_RE.finditer(text))
+    spans, _starts = _protected_spans_with_starts(text)
     return spans
 
 
@@ -80,12 +127,15 @@ def _ascii_bounded(text: str, start: int, end: int) -> bool:
 
 
 def _hotword_variant_key(token: str) -> str:
-    return re.sub(r"[\s._-]+", "", str(token).casefold())
+    s = str(token).casefold()
+    if s.isascii():
+        return s.translate(_VARIANT_TRANS)
+    return _VARIANT_RE.sub("", s)
 
 
 def _hotword_preference_rank(token: str) -> tuple[int, int, str]:
     text = str(token)
-    compact = re.sub(r"[\s._-]+", "", text)
+    compact = text.translate(_VARIANT_TRANS) if text.isascii() else _VARIANT_RE.sub("", text)
     has_upper = any(ch.isalpha() and ch.isupper() for ch in text)
     has_lower = any(ch.isalpha() and ch.islower() for ch in text)
     if compact == text and has_upper and has_lower:
@@ -128,8 +178,9 @@ def _levenshtein_at_most(a: str, b: str, max_edits: int) -> int:
     return previous[-1]
 
 
-def _pinyin_sequence(text: str) -> tuple[str, ...] | None:
-    """Return lowercase pinyin syllables for a CJK string, None if unavailable."""
+@lru_cache(maxsize=4096)
+def _pinyin_sequence_cached(text: str) -> tuple[str, ...] | None:
+    """Return cached lowercase pinyin syllables for a CJK string, None if unavailable."""
     try:
         from pypinyin import Style, lazy_pinyin
     except ModuleNotFoundError:
@@ -138,6 +189,12 @@ def _pinyin_sequence(text: str) -> tuple[str, ...] | None:
         return tuple(syllable.lower() for syllable in lazy_pinyin(text, style=Style.NORMAL, errors="ignore"))
     except Exception:
         return None
+
+
+def _pinyin_sequence(text: str) -> tuple[str, ...] | None:
+    if not text:
+        return ()
+    return _pinyin_sequence_cached(text)
 
 
 def _canonical_hotwords(hotwords: list[str]) -> tuple[list[str], list[str]]:
@@ -175,48 +232,205 @@ def _allowed_ascii_edits(compact_key: str, max_ascii_edits: int) -> int:
     return max_ascii_edits
 
 
-def _correct_ascii_pass(
+@dataclass(frozen=True, slots=True)
+class _AsciiHotwordIndex:
+    """Pre-compiled exact + SymSpell 1-delete index preserving lexicon priority order."""
+
+    targets: tuple[tuple[str, str], ...]
+    exact_map: dict[str, str]
+    full_eligible: dict[str, tuple[int, str]]
+    del1_index: dict[str, list[tuple[int, str, str]]]
+    by_len_eligible: dict[int, list[tuple[int, str, str]]]
+    min_eligible_len: int
+    max_eligible_len: int
+
+
+def _build_ascii_index(ascii_terms: list[str] | tuple[str, ...]) -> _AsciiHotwordIndex:
+    targets = tuple((_hotword_variant_key(term), term) for term in ascii_terms)
+    exact_map: dict[str, str] = {}
+    full_eligible: dict[str, tuple[int, str]] = {}
+    del1_index: dict[str, list[tuple[int, str, str]]] = {}
+    by_len_eligible: dict[int, list[tuple[int, str, str]]] = {}
+    min_len = 1 << 30
+    max_len = 0
+
+    for idx, (tkey, canonical) in enumerate(targets):
+        if tkey not in exact_map:
+            exact_map[tkey] = canonical
+        tlen = len(tkey)
+        if tlen < _ASCII_EDIT_MIN_LEN:
+            continue
+        if tlen < min_len:
+            min_len = tlen
+        if tlen > max_len:
+            max_len = tlen
+        full_eligible[tkey] = (idx, canonical)
+        by_len_eligible.setdefault(tlen, []).append((idx, tkey, canonical))
+        seen_dels: set[str] = set()
+        for pos in range(tlen):
+            d = tkey[:pos] + tkey[pos + 1 :]
+            if d in seen_dels:
+                continue
+            seen_dels.add(d)
+            del1_index.setdefault(d, []).append((idx, tkey, canonical))
+
+    return _AsciiHotwordIndex(
+        targets=targets,
+        exact_map=exact_map,
+        full_eligible=full_eligible,
+        del1_index=del1_index,
+        by_len_eligible=by_len_eligible,
+        min_eligible_len=min_len,
+        max_eligible_len=max_len,
+    )
+
+
+@lru_cache(maxsize=64)
+def _compile_hotword_index(hotwords_key: tuple[str, ...]) -> _AsciiHotwordIndex:
+    ascii_terms, _cjk_terms = _canonical_hotwords(list(hotwords_key))
+    return _build_ascii_index(ascii_terms)
+
+
+def _match_fuzzy_1(index: _AsciiHotwordIndex, candidate_key: str) -> str | None:
+    """Find earliest-listed hotword within Levenshtein distance 1 (exact equivalence)."""
+    if not index.full_eligible:
+        return None
+    cand_len = len(candidate_key)
+    if cand_len < index.min_eligible_len - 1 or cand_len > index.max_eligible_len + 1:
+        return None
+
+    best_idx = 1 << 30
+    best_canon: str | None = None
+
+    # Case 1: target has 1 extra char -> candidate_key is a 1-delete of target.
+    for idx, _tkey, canon in index.del1_index.get(candidate_key, ()):
+        best_idx = idx
+        best_canon = canon
+        break  # del1_index lists are inserted in strictly ascending idx order.
+
+    # Case 2 & 3: candidate has 1 extra char (insertion) OR 1 substitution (same length, Hamming == 1).
+    seen_dels: set[str] = set()
+    for i in range(cand_len):
+        d = candidate_key[:i] + candidate_key[i + 1 :]
+        if d in seen_dels:
+            continue
+        seen_dels.add(d)
+        hit = index.full_eligible.get(d)
+        if hit is not None and hit[0] < best_idx:
+            best_idx = hit[0]
+            best_canon = hit[1]
+        for idx, tkey, canon in index.del1_index.get(d, ()):
+            if idx >= best_idx:
+                break
+            if len(tkey) == cand_len:
+                diffs = 0
+                for a, b in zip(candidate_key, tkey, strict=True):
+                    if a != b:
+                        diffs += 1
+                        if diffs > 1:
+                            break
+                if diffs == 1:
+                    best_idx = idx
+                    best_canon = canon
+                    break
+    return best_canon
+
+
+def _match_fuzzy_general(index: _AsciiHotwordIndex, candidate_key: str, max_ascii_edits: int) -> str | None:
+    if not index.full_eligible or max_ascii_edits <= 0:
+        return None
+    if max_ascii_edits == 1:
+        return _match_fuzzy_1(index, candidate_key)
+    cand_len = len(candidate_key)
+    lo = max(_ASCII_EDIT_MIN_LEN, cand_len - max_ascii_edits)
+    hi = cand_len + max_ascii_edits
+    best_idx = 1 << 30
+    best_canon: str | None = None
+    for length in range(lo, hi + 1):
+        for idx, tkey, canon in index.by_len_eligible.get(length, ()):
+            if idx >= best_idx:
+                break
+            if _levenshtein_at_most(candidate_key, tkey, max_ascii_edits) <= max_ascii_edits:
+                best_idx = idx
+                best_canon = canon
+                break
+    return best_canon
+
+
+def _correct_ascii_pass_indexed(
     text: str,
-    targets: list[tuple[str, str]],
+    index: _AsciiHotwordIndex,
     pattern: re.Pattern[str],
     *,
     max_ascii_edits: int,
     changes: list[tuple[str, str]],
-) -> str:
+    protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None,
+) -> tuple[str, bool, tuple[list[tuple[int, int]], list[int]]]:
+    spans, starts = protected_cache if protected_cache is not None else _protected_spans_with_starts(text)
     replacements: list[tuple[int, int, str]] = []
-    protected = _protected_spans(text)
+    exact_map = index.exact_map
+
     for match in pattern.finditer(text):
-        if _overlaps(match.start(), match.end(), protected):
+        start = match.start()
+        end = match.end()
+        if _overlaps_sorted(start, end, spans, starts):
             continue
         candidate = match.group(0)
         candidate_key = _hotword_variant_key(candidate)
         if not candidate_key:
             continue
-        # Exact match (surface or case/separator variant) takes precedence over fuzzy.
-        exact_matched = False
-        for target_key, canonical in targets:
-            if candidate == canonical:
-                exact_matched = True
-                break
-            if candidate_key == target_key:
-                # Case / spacing / separator variant of a known hotword.
-                replacements.append((match.start(), match.end(), canonical))
-                changes.append((candidate, canonical))
-                exact_matched = True
-                break
-        if exact_matched:
+        exact_canon = exact_map.get(candidate_key)
+        if exact_canon is not None:
+            if candidate != exact_canon:
+                replacements.append((start, end, exact_canon))
+                changes.append((candidate, exact_canon))
             continue
-
         if max_ascii_edits > 0:
-            for target_key, canonical in targets:
-                allowed = _allowed_ascii_edits(target_key, max_ascii_edits)
-                if allowed and _levenshtein_at_most(candidate_key, target_key, allowed) <= allowed:
-                    replacements.append((match.start(), match.end(), canonical))
-                    changes.append((candidate, canonical))
-                    break
+            fuzzy_canon = _match_fuzzy_general(index, candidate_key, max_ascii_edits)
+            if fuzzy_canon is not None:
+                replacements.append((start, end, fuzzy_canon))
+                changes.append((candidate, fuzzy_canon))
 
-    for start, end, canonical in reversed(replacements):
-        text = text[:start] + canonical + text[end:]
+    if not replacements:
+        return text, False, (spans, starts)
+
+    out_parts: list[str] = []
+    cursor = 0
+    for start, end, canonical in replacements:
+        out_parts.append(text[cursor:start])
+        out_parts.append(canonical)
+        cursor = end
+    out_parts.append(text[cursor:])
+    return "".join(out_parts), True, (spans, starts)
+
+
+def _correct_ascii_indexed(
+    text: str,
+    index: _AsciiHotwordIndex,
+    *,
+    max_ascii_edits: int,
+    changes: list[tuple[str, str]],
+) -> str:
+    if not index.targets:
+        return text
+
+    text, changed1, cached = _correct_ascii_pass_indexed(
+        text,
+        index,
+        _ASCII_RUN_RE,
+        max_ascii_edits=max_ascii_edits,
+        changes=changes,
+    )
+    if not changed1 and " " not in text:
+        return text
+    text, _changed2, _cached2 = _correct_ascii_pass_indexed(
+        text,
+        index,
+        _ASCII_WORD_RE,
+        max_ascii_edits=max_ascii_edits,
+        changes=changes,
+        protected_cache=None if changed1 else cached,
+    )
     return text
 
 
@@ -229,15 +443,12 @@ def _correct_ascii(
 ) -> str:
     if not ascii_terms:
         return text
-
-    targets = [(_hotword_variant_key(term), term) for term in ascii_terms]
-    # Phrase pass first so multiword hotwords win as a whole; the word pass
-    # then recovers variants inside runs the phrase pass left untouched.
-    # Already-canonical words hit the ``candidate == canonical`` break, so
-    # the second pass neither re-replaces nor double-records.
-    text = _correct_ascii_pass(text, targets, _ASCII_RUN_RE, max_ascii_edits=max_ascii_edits, changes=changes)
-    text = _correct_ascii_pass(text, targets, _ASCII_WORD_RE, max_ascii_edits=max_ascii_edits, changes=changes)
-    return text
+    return _correct_ascii_indexed(
+        text,
+        _build_ascii_index(ascii_terms),
+        max_ascii_edits=max_ascii_edits,
+        changes=changes,
+    )
 
 
 _NEAR_PINYIN_MIN_LEN = 3
@@ -334,20 +545,26 @@ class PinyinLexiconIndex:
     ) -> dict[str, object] | None:
         if not self._by_exact:
             return None
-        protected = _protected_spans(text)
+        protected: list[tuple[int, int]] | None = None
+        starts: list[int] = []
+        min_len = self._lengths[-1]
         for match in _CJK_RUN_RE.finditer(text):
             run = match.group(0)
+            if len(run) < min_len:
+                continue
+            if protected is None:
+                protected, starts = _protected_spans_with_starts(text)
             origin = match.start()
             run_pinyin = _pinyin_sequence(run)
             if not run_pinyin or len(run_pinyin) != len(run):
                 continue
-            for offset in range(len(run)):
+            for offset in range(len(run) - min_len + 1):
                 for length in self._lengths:
                     if offset + length > len(run):
                         continue
                     start = origin + offset
                     end = start + length
-                    if _overlaps(start, end, protected):
+                    if _overlaps_sorted(start, end, protected, starts):
                         continue
                     window = text[start:end]
                     window_pinyin = run_pinyin[offset : offset + length]
@@ -394,6 +611,21 @@ class PinyinLexiconIndex:
         return None
 
 
+@lru_cache(maxsize=32)
+def _cached_pinyin_index(
+    hotwords_key: tuple[str, ...],
+    frequencies_key: tuple[tuple[str, int], ...],
+    allow_near_pinyin: bool,
+    meanings_key: tuple[tuple[str, str], ...],
+) -> PinyinLexiconIndex:
+    return PinyinLexiconIndex(
+        list(hotwords_key),
+        frequencies=dict(frequencies_key) if frequencies_key else None,
+        allow_near_pinyin=allow_near_pinyin,
+        meanings=dict(meanings_key) if meanings_key else None,
+    )
+
+
 def ambiguous_pinyin_span(
     text: str,
     hotwords: list[str],
@@ -409,11 +641,15 @@ def ambiguous_pinyin_span(
     Frequency is a sort key, not evidence that a candidate is correct.
     The leftmost unprotected window wins; longer hotwords win at that offset.
     """
-    index = PinyinLexiconIndex(
-        hotwords,
-        frequencies=frequencies,
-        allow_near_pinyin=allow_near_pinyin,
-        meanings=meanings,
+    if not hotwords or not text:
+        return None
+    freq_key = tuple(sorted((str(k), int(v)) for k, v in frequencies.items())) if frequencies else ()
+    meanings_key = tuple(sorted((str(k), str(v)) for k, v in meanings.items())) if meanings else ()
+    index = _cached_pinyin_index(
+        tuple(str(h) for h in hotwords),
+        freq_key,
+        bool(allow_near_pinyin),
+        meanings_key,
     )
     return index.find_span(text, is_eligible=is_eligible)
 
@@ -535,6 +771,39 @@ def apply_lexicon_replacements(
     return updated, changes
 
 
+def _dst_safe_for_batch(src: str, dst: str) -> bool:
+    """Return True when replacing all unblocked *src* occurrences with *dst* cannot affect later protected spans."""
+    if not dst or any(ch in _BATCH_PROTECTED_DELIMS for ch in dst) or any(ch.isdigit() for ch in dst):
+        return False
+    # Adjacent replacement edges only affect mixed-script ASCII neighbors if dst alters ASCII boundary class.
+    if _ascii_word_char(dst[0]) != _ascii_word_char(src[0]) or _ascii_word_char(dst[-1]) != _ascii_word_char(src[-1]):
+        return False
+    return (
+        not _CJK_NUM_RE.search(dst)
+        and not _NEGATION_RE.search(dst)
+        and "不" not in dst
+        and "没" not in dst
+        and "别" not in dst
+        and not dst.startswith(("w", "W"))
+        and not src.isspace()
+    )
+
+
+@lru_cache(maxsize=64)
+def _compile_replacements(
+    pairs_key: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str, bool, str, bool], ...]:
+    ordered = sorted(pairs_key, key=lambda pair: len(pair[0]), reverse=True)
+    out: list[tuple[str, str, bool, str, bool]] = []
+    for src, dst in ordered:
+        if not src or src == dst:
+            continue
+        ascii_src = src.isascii()
+        needle = src.lower() if ascii_src else src
+        out.append((src, dst, ascii_src, needle, _dst_safe_for_batch(src, dst)))
+    return tuple(out)
+
+
 def _replace_outside_protected(
     text: str,
     replacements: list[tuple[str, str]],
@@ -544,15 +813,23 @@ def _replace_outside_protected(
         return text, []
     changes: list[tuple[str, str]] = []
     updated = text
-    ordered = sorted(replacements, key=lambda pair: len(pair[0]), reverse=True)
-    for src, dst in ordered:
-        if not src or src == dst:
+    compiled = _compile_replacements(tuple((str(s), str(d)) for s, d in replacements))
+    lower_cache: str | None = None
+    protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None
+
+    for src, dst, ascii_src, needle, batch_mode in compiled:
+        if ascii_src:
+            if lower_cache is None:
+                lower_cache = updated.lower()
+            haystack = lower_cache
+        else:
+            haystack = updated
+        if needle not in haystack:
             continue
-        ascii_src = src.isascii()
-        needle = src.lower() if ascii_src else src
+
+        batch_edits: list[tuple[int, int]] = []
         search_from = 0
         while True:
-            haystack = updated.lower() if ascii_src else updated
             index = haystack.find(needle, search_from)
             if index < 0:
                 break
@@ -561,7 +838,10 @@ def _replace_outside_protected(
             if actual == dst:
                 search_from = end
                 continue
-            blocked = _overlaps(index, end, _protected_spans(updated))
+            if protected_cache is None:
+                protected_cache = _protected_spans_with_starts(updated)
+            spans, starts = protected_cache
+            blocked = _overlaps_sorted(index, end, spans, starts)
             if ascii_src and not _ascii_bounded(updated, index, end):
                 blocked = True
             # A mixed-script alias such as claw的c must not consume only the
@@ -582,9 +862,29 @@ def _replace_outside_protected(
             if blocked:
                 search_from = index + 1
                 continue
-            updated = updated[:index] + dst + updated[end:]
-            changes.append((actual, dst))
-            search_from = index + len(dst)
+            if batch_mode:
+                batch_edits.append((index, end))
+                changes.append((actual, dst))
+                search_from = end
+            else:
+                updated = updated[:index] + dst + updated[end:]
+                changes.append((actual, dst))
+                lower_cache = None
+                protected_cache = None
+                haystack = updated.lower() if ascii_src else updated
+                search_from = index + len(dst)
+
+        if batch_edits:
+            parts: list[str] = []
+            cur = 0
+            for start, end in batch_edits:
+                parts.append(updated[cur:start])
+                parts.append(dst)
+                cur = end
+            parts.append(updated[cur:])
+            updated = "".join(parts)
+            lower_cache = None
+            protected_cache = None
     return updated, changes
 
 
@@ -768,6 +1068,6 @@ def correct_hotwords(
     if not hotwords:
         return corrected, changes
 
-    ascii_terms, _cjk_terms = _canonical_hotwords(hotwords)
-    corrected = _correct_ascii(corrected, ascii_terms, max_ascii_edits=max_ascii_edits, changes=changes)
+    index = _compile_hotword_index(tuple(str(h) for h in hotwords))
+    corrected = _correct_ascii_indexed(corrected, index, max_ascii_edits=max_ascii_edits, changes=changes)
     return corrected, changes

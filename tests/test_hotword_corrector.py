@@ -229,3 +229,145 @@ def test_lexicon_from_args_merges_context_and_cli_hotwords() -> None:
     assert ("张征", "张拯") in replacements
     assert ("Githup", "GitHub") in replacements
     assert compose_effective_hotwords(args) == hotwords
+
+
+def test_indexed_hotwords_exact_oracle_equivalence() -> None:
+    import random
+    import re
+
+    from recordian import hotword_corrector as hc
+
+    def _ref_replace_outside_protected(text: str, replacements: list[tuple[str, str]]) -> tuple[str, list[tuple[str, str]]]:
+        changes: list[tuple[str, str]] = []
+        updated = text
+        for src, dst in sorted(replacements, key=lambda pair: len(pair[0]), reverse=True):
+            if not src or src == dst:
+                continue
+            ascii_src = src.isascii()
+            needle = src.lower() if ascii_src else src
+            search_from = 0
+            while True:
+                haystack = updated.lower() if ascii_src else updated
+                index = haystack.find(needle, search_from)
+                if index < 0:
+                    break
+                end = index + len(src)
+                actual = updated[index:end]
+                if actual == dst:
+                    search_from = end
+                    continue
+                blocked = hc._overlaps(index, end, hc._protected_spans(updated))
+                if ascii_src and not hc._ascii_bounded(updated, index, end):
+                    blocked = True
+                if hc._ascii_word_char(src[0]) and index > 0 and hc._ascii_word_char(updated[index - 1]):
+                    blocked = True
+                if (
+                    not ascii_src
+                    and hc._ascii_word_char(src[-1])
+                    and end < len(updated)
+                    and updated[end].isascii()
+                    and (updated[end].isalpha() or updated[end] == "_")
+                ):
+                    blocked = True
+                if blocked:
+                    search_from = index + 1
+                    continue
+                updated = updated[:index] + dst + updated[end:]
+                changes.append((actual, dst))
+                search_from = index + len(dst)
+        return updated, changes
+
+    def _ref_ascii_pass(text: str, targets: list[tuple[str, str]], pattern: re.Pattern[str], max_edits: int, changes: list[tuple[str, str]]) -> str:
+        repls: list[tuple[int, int, str]] = []
+        protected = hc._protected_spans(text)
+        for m in pattern.finditer(text):
+            if hc._overlaps(m.start(), m.end(), protected):
+                continue
+            cand = m.group(0)
+            ckey = hc._hotword_variant_key(cand)
+            if not ckey:
+                continue
+            exact = False
+            for tkey, canon in targets:
+                if cand == canon:
+                    exact = True
+                    break
+                if ckey == tkey:
+                    repls.append((m.start(), m.end(), canon))
+                    changes.append((cand, canon))
+                    exact = True
+                    break
+            if exact:
+                continue
+            if max_edits > 0:
+                for tkey, canon in targets:
+                    allowed = hc._allowed_ascii_edits(tkey, max_edits)
+                    if allowed and hc._levenshtein_at_most(ckey, tkey, allowed) <= allowed:
+                        repls.append((m.start(), m.end(), canon))
+                        changes.append((cand, canon))
+                        break
+        for start, end, canon in reversed(repls):
+            text = text[:start] + canon + text[end:]
+        return text
+
+    def _ref_correct(text: str, hotwords: list[str], *, max_ascii_edits: int = 1, replacements: list[tuple[str, str]] | None = None) -> tuple[str, list[tuple[str, str]]]:
+        if not text.strip():
+            return text, []
+        changes: list[tuple[str, str]] = []
+        corrected = text
+        if replacements:
+            corrected, ch = _ref_replace_outside_protected(corrected, replacements)
+            changes.extend(ch)
+        if not hotwords:
+            return corrected, changes
+        ascii_terms, _ = hc._canonical_hotwords(hotwords)
+        if ascii_terms:
+            targets = [(hc._hotword_variant_key(t), t) for t in ascii_terms]
+            corrected = _ref_ascii_pass(corrected, targets, hc._ASCII_RUN_RE, max_ascii_edits, changes)
+            corrected = _ref_ascii_pass(corrected, targets, hc._ASCII_WORD_RE, max_ascii_edits, changes)
+        return corrected, changes
+
+    # Transposition trap (abcde vs bcdea must not match under edit=1), overlapping spans, tie-breaks, chained aliases
+    edge_hws = ["AbcdeF", "BcdeaF", "Recordian", "OpenClaw", "TargetX", "Target", "Codex", "GitHub", "AlphaBeta", "AlphaBete"]
+    edge_reps = [("recodian", "Recordian"), ("clawd的c", "Claude"), ("foo", "BAR"), ("BAR", "Baz"), ("claw的opus", "Claude的Opus")]
+    samples = [
+        "用 bcdeaf 和 abcdef，不要 abcdef，foo_123.45 还有 https://Recordian.dev",
+        "试试 target 和 targte 和 alphabeta，以及 clawd的cli 与 clawd的c",
+        "foo foo 测试 `recodian` 与 claw的opus5.5 还有 Githup 和 githu 和 githup1",
+        "send to codex 123 open claw and open_claw plus check the codes",
+    ]
+    rng = random.Random(42)
+    toks = ["abcdef", "bcdeaf", "abcdefx", "acdef", "recodian", "Target", "target", "targtx", "githup", "githu", "githuppp", "open", "claw", "codex", "foo", "clawd的c", "claw的opus5.5", "不要", "123.45", "`Target`", "https://foo.bar/Target", "a_b_c", "中文", "，", " "]
+    for _ in range(150):
+        samples.append("".join(rng.choices(toks, k=rng.randint(4, 18))))
+
+    for sample in samples:
+        for ed in (0, 1, 2):
+            got = correct_hotwords(sample, edge_hws, max_ascii_edits=ed, replacements=edge_reps)
+            exp = _ref_correct(sample, edge_hws, max_ascii_edits=ed, replacements=edge_reps)
+            assert got == exp, f"Oracle mismatch for {sample!r} ed={ed}: {got!r} != {exp!r}"
+
+
+def test_hotword_and_pinyin_hotpath_speed_budget() -> None:
+    import time
+
+    from recordian.hotword_corrector import ambiguous_pinyin_span
+
+    hws = (
+        [f"HotWord{i}" for i in range(400)]
+        + [f"北冥引擎{i}" for i in range(100)]
+        + ["Recordian", "万有戏", "Orca", "北冥引擎", "Magpie", "SinkTalk", "Claude", "Codex", "Next.js", "GPT-4o"]
+    )
+    reps = [(f"typo{i}", f"HotWord{i}") for i in range(80)] + [("gostty", "Ghostty"), ("recodian", "Recordian"), ("clawd", "Claude")]
+    txt = "我现在用 recodian 在 gostty 里写 clawd code，讨论北冥引擎、万有戏官网、next js 和 typo15 接口，不要 codex，参考 https://example.com/a/b 版本 2026。" * 10
+
+    correct_hotwords(txt, hws, replacements=reps)
+    ambiguous_pinyin_span(txt, hws)
+
+    n = 100
+    t0 = time.perf_counter()
+    for _ in range(n):
+        correct_hotwords(txt, hws, replacements=reps)
+        ambiguous_pinyin_span(txt, hws)
+    per_call_ms = (time.perf_counter() - t0) * 1000 / n
+    assert per_call_ms < 2.0, f"Combined hotpath too slow: {per_call_ms:.3f} ms/call"
