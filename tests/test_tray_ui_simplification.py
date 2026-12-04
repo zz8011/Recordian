@@ -309,7 +309,7 @@ def test_menu_refresh_does_not_mutate_or_restart(tmp_path: Path) -> None:
     assert app._appindicator_status_item.get_label() == "就绪 · 按住 右 Ctrl 说话"
 
     assert "更多" not in labels
-    assert "润色风格" in labels
+    assert "润色风格：默认" in labels
     assert "声纹注册..." not in labels
     assert "诊断..." not in labels
     assert app._appindicator_preset_menu_item.get_sensitive()
@@ -351,4 +351,254 @@ def test_menu_refresh_does_not_mutate_or_restart(tmp_path: Path) -> None:
 
     intent = app._appindicator_preset_items["intent"]
     intent.set_active(True)
+    assert ("preset", "intent") in app.calls
+
+
+def test_preset_submenu_shows_active_label_and_rebuilds_on_switch(tmp_path: Path) -> None:
+    gtk, glib = _gtk()
+    from recordian.tray_menu import build_appindicator_menu, update_tray_menu
+
+    config = {
+        "trigger_mode": "ptt",
+        "hotkey": "<ctrl_r>",
+        "enable_text_refine": True,
+        "refine_preset": "default",
+    }
+    app = _fake_app(tmp_path, config)
+    app._gtk = gtk
+    app._glib = glib
+    menu = build_appindicator_menu(app, None, gtk, glib)
+
+    assert "润色风格：默认" in _menu_labels(menu)
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：默认"
+    initial_items = dict(app._appindicator_preset_items)
+    assert initial_items["default"].get_active() is True
+    assert initial_items["formal"].get_active() is False
+
+    # Switch to formal and sync: root label updates and submenu rebuilds with fresh widgets.
+    app._config["refine_preset"] = "formal"
+    stored = json.loads(app.config_path.read_text(encoding="utf-8"))
+    stored["refine_preset"] = "formal"
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    _pump(glib)
+
+    assert app.calls == []
+    assert app.backend.restart_calls == 0
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：正式"
+    formal_items = dict(app._appindicator_preset_items)
+    assert formal_items["formal"] is not initial_items["formal"]
+    assert formal_items["formal"].get_active() is True
+    assert sum(1 for item in formal_items.values() if item.get_active()) == 1
+
+    # Switch to English and sync again.
+    app._config["refine_preset"] = "English"
+    stored["refine_preset"] = "English"
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    _pump(glib)
+
+    assert app.calls == []
+    assert app.backend.restart_calls == 0
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：English"
+    english_items = dict(app._appindicator_preset_items)
+    assert english_items["English"] is not formal_items["English"]
+    assert english_items["English"].get_active() is True
+    assert sum(1 for item in english_items.values() if item.get_active()) == 1
+
+
+def test_preset_menu_label_and_rebuild_without_gi(tmp_path: Path) -> None:
+    from recordian.tray_menu import build_appindicator_menu, update_tray_menu
+
+    class _FakeMenu:
+        def __init__(self) -> None:
+            self._children: list[Any] = []
+
+        def append(self, item: Any) -> None:
+            self._children.append(item)
+
+        def remove(self, item: Any) -> None:
+            if item in self._children:
+                self._children.remove(item)
+
+        def get_children(self) -> list[Any]:
+            return list(self._children)
+
+        def show_all(self) -> None:
+            return None
+
+    class _FakeMenuItem:
+        def __init__(self, label: str = "") -> None:
+            self._label = label
+            self._sensitive = True
+            self._submenu: Any = None
+            self._handlers: dict[str, list[Any]] = {}
+
+        def get_label(self) -> str:
+            return self._label
+
+        def set_label(self, label: str) -> None:
+            self._label = label
+
+        def get_sensitive(self) -> bool:
+            return self._sensitive
+
+        def set_sensitive(self, sensitive: bool) -> None:
+            self._sensitive = bool(sensitive)
+
+        def set_submenu(self, submenu: Any) -> None:
+            self._submenu = submenu
+
+        def connect(self, signal: str, callback: Any) -> None:
+            self._handlers.setdefault(signal, []).append(callback)
+
+        def _emit(self, signal: str) -> None:
+            for cb in self._handlers.get(signal, []):
+                cb(self)
+
+    class _FakeSeparatorMenuItem(_FakeMenuItem):
+        pass
+
+    class _FakeCheckMenuItem(_FakeMenuItem):
+        def __init__(self, label: str = "") -> None:
+            super().__init__(label=label)
+            self._active = False
+
+        def get_active(self) -> bool:
+            return self._active
+
+        def set_active(self, active: bool) -> None:
+            flag = bool(active)
+            if self._active == flag:
+                return
+            self._active = flag
+            self._emit("toggled")
+
+    class _FakeRadioMenuItem(_FakeMenuItem):
+        def __init__(self, group: _FakeRadioMenuItem | None = None, label: str = "") -> None:
+            super().__init__(label=label)
+            self._group: list[_FakeRadioMenuItem] = group._group if group is not None else []
+            self._group.append(self)
+            self._active = group is None
+
+        def get_active(self) -> bool:
+            return self._active
+
+        def set_active(self, active: bool) -> None:
+            flag = bool(active)
+            if self._active == flag:
+                return
+            if flag:
+                for sibling in list(self._group):
+                    if sibling is not self and sibling._active:
+                        sibling._active = False
+                        sibling._emit("toggled")
+            self._active = flag
+            self._emit("toggled")
+
+    class _FakeGtk:
+        Menu = _FakeMenu
+        MenuItem = _FakeMenuItem
+        SeparatorMenuItem = _FakeSeparatorMenuItem
+        CheckMenuItem = _FakeCheckMenuItem
+        RadioMenuItem = _FakeRadioMenuItem
+
+    class _FakeGLib:
+        def __init__(self) -> None:
+            self._queue: list[Any] = []
+
+        def idle_add(self, fn: Any) -> int:
+            self._queue.append(fn)
+            return len(self._queue)
+
+        def flush(self) -> None:
+            while self._queue:
+                fn = self._queue.pop(0)
+                if fn():
+                    self._queue.append(fn)
+
+    glib = _FakeGLib()
+    config = {
+        "trigger_mode": "ptt",
+        "hotkey": "<ctrl_r>",
+        "enable_text_refine": True,
+        "refine_preset": "default",
+    }
+    app = _fake_app(tmp_path, config)
+    app._gtk = _FakeGtk
+    app._glib = glib
+
+    menu = build_appindicator_menu(app, None, _FakeGtk, glib)
+    assert "润色风格：默认" in _menu_labels(menu)
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：默认"
+    assert app._appindicator_preset_menu_item.get_sensitive() is True
+    initial_items = dict(app._appindicator_preset_items)
+    assert initial_items["default"].get_active() is True
+    assert sum(1 for item in initial_items.values() if item.get_active()) == 1
+
+    # Switch config to formal: root label updates and submenu rebuilds with fresh widgets.
+    app._config["refine_preset"] = "formal"
+    stored = json.loads(app.config_path.read_text(encoding="utf-8"))
+    stored["refine_preset"] = "formal"
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    glib.flush()
+
+    assert app.calls == []
+    assert app.backend.restart_calls == 0
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：正式"
+    formal_items = dict(app._appindicator_preset_items)
+    assert formal_items["formal"] is not initial_items["formal"]
+    assert formal_items["formal"].get_active() is True
+    assert sum(1 for item in formal_items.values() if item.get_active()) == 1
+
+    # Switch to English: root label shows English and submenu rebuilds again.
+    app._config["refine_preset"] = "English"
+    stored["refine_preset"] = "English"
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    glib.flush()
+
+    assert app.calls == []
+    assert app.backend.restart_calls == 0
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：English"
+    english_items = dict(app._appindicator_preset_items)
+    assert english_items["English"] is not formal_items["English"]
+    assert english_items["English"].get_active() is True
+    assert sum(1 for item in english_items.values() if item.get_active()) == 1
+
+    # Disable text refine: submenu sensitivity updates cleanly while keeping label.
+    app._config["enable_text_refine"] = False
+    stored["enable_text_refine"] = False
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    glib.flush()
+
+    assert app.calls == []
+    assert app._appindicator_preset_menu_item.get_sensitive() is False
+    assert app._appindicator_preset_menu_item.get_label() == "润色风格：English"
+    disabled_items = dict(app._appindicator_preset_items)
+    assert disabled_items["English"] is not english_items["English"]
+
+    # Re-enable text refine and activate "intent": triggers switch_preset("intent").
+    app._config["enable_text_refine"] = True
+    stored["enable_text_refine"] = True
+    app.config_path.write_text(json.dumps(stored), encoding="utf-8")
+    app._preset_menu_last_sync_ts = 0.0
+    app.calls.clear()
+    update_tray_menu(app)
+    glib.flush()
+
+    assert app._appindicator_preset_menu_item.get_sensitive() is True
+    app._appindicator_preset_items["intent"].set_active(True)
     assert ("preset", "intent") in app.calls

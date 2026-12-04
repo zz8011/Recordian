@@ -46,6 +46,27 @@ def list_tray_refine_presets() -> list[str]:
     return ordered if ordered else ["default"]
 
 
+PRESET_DISPLAY_LABELS: dict[str, str] = {
+    "default": "默认",
+    "intent": "意图整理",
+    "formal": "正式",
+    "meeting": "会议",
+    "summary": "总结",
+    "technical": "提示词",
+}
+
+
+def preset_display_label(preset_name: str) -> str:
+    """Return the user-facing label for a refine preset."""
+    name = str(preset_name or "").strip() or "default"
+    return PRESET_DISPLAY_LABELS.get(name, name)
+
+
+def preset_menu_parent_label(preset_name: str) -> str:
+    """Return the root tray menu label showing the active preset."""
+    return f"润色风格：{preset_display_label(preset_name)}"
+
+
 def backend_toggle_label(running: bool) -> str:
     return "暂停听写" if running else "开始听写"
 
@@ -194,7 +215,8 @@ def build_appindicator_menu(
     menu.append(text_refine_item)
     app._appindicator_text_refine_item = text_refine_item
 
-    preset_menu_item = Gtk.MenuItem(label="润色风格")
+    current_preset = str(config.get("refine_preset", "default")).strip() or "default"
+    preset_menu_item = Gtk.MenuItem(label=preset_menu_parent_label(current_preset))
     preset_submenu = Gtk.Menu()
     app._appindicator_preset_submenu = preset_submenu
     app._appindicator_preset_menu_item = preset_menu_item
@@ -226,21 +248,13 @@ def refresh_appindicator_preset_submenu(app: Any, Gtk: Any) -> None:
     config = ConfigManager.load(app.config_path)
     current_preset = str(config.get("refine_preset", "default")).strip() or "default"
     refine_on = bool(config.get("enable_text_refine", False))
-    preset_labels = {
-        "default": "默认",
-        "intent": "意图整理",
-        "formal": "正式",
-        "meeting": "会议",
-        "summary": "总结",
-        "technical": "提示词",
-    }
 
     radio_group = None
     item_map: dict[str, Any] = {}
     _begin_menu_sync(app)
     try:
         for preset in presets:
-            preset_item = Gtk.RadioMenuItem(group=radio_group, label=preset_labels.get(preset, preset))
+            preset_item = Gtk.RadioMenuItem(group=radio_group, label=preset_display_label(preset))
             if radio_group is None:
                 radio_group = preset_item
             if preset == current_preset:
@@ -257,6 +271,16 @@ def refresh_appindicator_preset_submenu(app: Any, Gtk: Any) -> None:
                     current_name = str(cached.get("refine_preset", "default")).strip() or "default"
                     current_item = getattr(app, "_appindicator_preset_items", {}).get(current_name)
                     _set_check_active(app, current_item, True)
+                    glib = getattr(app, "_glib", None)
+                    if glib is not None:
+
+                        def _rebuild_preset_menu() -> bool:
+                            refresh_appindicator_preset_submenu(app, Gtk)
+                            return False
+
+                        glib.idle_add(_rebuild_preset_menu)
+                    else:
+                        refresh_appindicator_preset_submenu(app, Gtk)
                     return
                 app.root.after(0, lambda name=chosen: app.switch_preset(name))
 
@@ -268,15 +292,21 @@ def refresh_appindicator_preset_submenu(app: Any, Gtk: Any) -> None:
 
     preset_menu_item = getattr(app, "_appindicator_preset_menu_item", None)
     if preset_menu_item is not None:
-        preset_menu_item.set_sensitive(refine_on)
+        target_label = preset_menu_parent_label(current_preset)
+        if preset_menu_item.get_label() != target_label:
+            preset_menu_item.set_label(target_label)
+        if bool(preset_menu_item.get_sensitive()) != refine_on:
+            preset_menu_item.set_sensitive(refine_on)
 
     app._appindicator_preset_items = item_map
     app._appindicator_preset_names = presets
+    app._appindicator_current_preset = current_preset
+    app._appindicator_refine_enabled = refine_on
     preset_submenu.show_all()
 
 
 def sync_appindicator_preset_submenu(app: Any) -> None:
-    """同步托盘预设菜单：列表变化时重建，列表不变时仅更新选中项。"""
+    """同步托盘预设菜单：状态或列表变化时重建以刷新 DBusMenu 勾选状态。"""
     import time
 
     now = time.monotonic()
@@ -285,19 +315,33 @@ def sync_appindicator_preset_submenu(app: Any) -> None:
     app._preset_menu_last_sync_ts = now
 
     presets_now = list_tray_refine_presets()
-    if presets_now != getattr(app, "_appindicator_preset_names", []):
-        refresh_appindicator_preset_submenu(app, getattr(app, "_gtk", None))
+    config = ConfigManager.load(app.config_path)
+    current_preset = str(config.get("refine_preset", "default")).strip() or "default"
+    refine_on = bool(config.get("enable_text_refine", False))
+
+    presets_changed = presets_now != getattr(app, "_appindicator_preset_names", [])
+    preset_changed = current_preset != getattr(app, "_appindicator_current_preset", None)
+    refine_changed = refine_on != getattr(app, "_appindicator_refine_enabled", None)
+    gtk = getattr(app, "_gtk", None)
+    if gtk is not None and (presets_changed or preset_changed or refine_changed):
+        refresh_appindicator_preset_submenu(app, gtk)
+        return
+    if presets_changed:
+        refresh_appindicator_preset_submenu(app, gtk)
         return
 
     if not getattr(app, "_appindicator_preset_items", None):
         return
 
-    config = ConfigManager.load(app.config_path)
-    current_preset = str(config.get("refine_preset", "default")).strip() or "default"
-    refine_on = bool(config.get("enable_text_refine", False))
     preset_menu_item = getattr(app, "_appindicator_preset_menu_item", None)
     if preset_menu_item is not None:
-        preset_menu_item.set_sensitive(refine_on)
+        target_label = preset_menu_parent_label(current_preset)
+        if preset_menu_item.get_label() != target_label:
+            preset_menu_item.set_label(target_label)
+        if bool(preset_menu_item.get_sensitive()) != refine_on:
+            preset_menu_item.set_sensitive(refine_on)
+    app._appindicator_current_preset = current_preset
+    app._appindicator_refine_enabled = refine_on
     if not refine_on:
         return
     item = app._appindicator_preset_items.get(current_preset)
@@ -334,14 +378,15 @@ def update_tray_menu(app: Any) -> None:
         except Exception:
             cfg = {}
         label = status_summary_label(app.state, cfg)
-        if status_item is not None:
+        if status_item is not None and status_item.get_label() != label:
             status_item.set_label(label)
+        can_copy = bool(app.state.last_run.text)
         copy_text_item = getattr(app, "_appindicator_copy_text_item", None)
-        if copy_text_item is not None:
-            copy_text_item.set_sensitive(bool(app.state.last_run.text))
+        if copy_text_item is not None and bool(copy_text_item.get_sensitive()) != can_copy:
+            copy_text_item.set_sensitive(can_copy)
         confirm_text_item = getattr(app, "_appindicator_confirm_text_item", None)
-        if confirm_text_item is not None:
-            confirm_text_item.set_sensitive(bool(app.state.last_run.text))
+        if confirm_text_item is not None and bool(confirm_text_item.get_sensitive()) != can_copy:
+            confirm_text_item.set_sensitive(can_copy)
         _set_check_active(
             app,
             getattr(app, "_appindicator_streaming_item", None),
@@ -354,12 +399,19 @@ def update_tray_menu(app: Any) -> None:
             getattr(app, "_appindicator_voice_wake_item", None),
             bool(cfg.get("enable_voice_wake", False)),
         )
+        current_preset = str(cfg.get("refine_preset", "default")).strip() or "default"
         preset_menu_item = getattr(app, "_appindicator_preset_menu_item", None)
         if preset_menu_item is not None:
-            preset_menu_item.set_sensitive(refine_on)
+            target_preset_label = preset_menu_parent_label(current_preset)
+            if preset_menu_item.get_label() != target_preset_label:
+                preset_menu_item.set_label(target_preset_label)
+            if bool(preset_menu_item.get_sensitive()) != refine_on:
+                preset_menu_item.set_sensitive(refine_on)
         backend_toggle_item = getattr(app, "_appindicator_backend_toggle_item", None)
         if backend_toggle_item is not None:
-            backend_toggle_item.set_label(backend_toggle_label(bool(app.state.backend_running)))
+            target_backend_label = backend_toggle_label(bool(app.state.backend_running))
+            if backend_toggle_item.get_label() != target_backend_label:
+                backend_toggle_item.set_label(target_backend_label)
         sync_appindicator_preset_submenu(app)
         if getattr(app, "_appindicator_icon_path", None) != icon_path:
             try:
@@ -396,8 +448,11 @@ def collect_recent_runtime_rows(state: Any) -> list[dict[str, str]]:
 
 
 __all__ = [
+    "PRESET_DISPLAY_LABELS",
     "get_logo_path",
     "list_tray_refine_presets",
+    "preset_display_label",
+    "preset_menu_parent_label",
     "backend_toggle_label",
     "build_appindicator_menu",
     "refresh_appindicator_preset_submenu",

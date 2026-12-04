@@ -1,4 +1,5 @@
 import inspect
+import json
 import queue
 import threading
 from pathlib import Path
@@ -503,3 +504,30 @@ def test_status_summary_names_stopped_and_error() -> None:
     assert _status_summary_label(stopped).startswith("已停止")
     failed = UiState(status="error", backend_running=True, detail="microphone missing")
     assert _status_summary_label(failed) == "出错"
+
+
+def test_switch_preset_invalidates_cache_and_resets_submenu_sync_throttle(tmp_path: Path) -> None:
+    config_path = tmp_path / "hotkey.json"
+    config_path.write_text(
+        json.dumps({"enable_text_refine": True, "refine_preset": "intent"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    app = _make_headless_tray_app(config_path)
+    app._config_cache = {"enable_text_refine": True, "refine_preset": "intent"}
+    app._config_cache_mtime = 12345.0
+    app._preset_menu_last_sync_ts = 999999.0
+    menu_updates: list[str] = []
+
+    def _capture_menu_update() -> None:
+        cached = app._get_cached_config()
+        menu_updates.append(str(cached.get("refine_preset", "")))
+
+    app._update_tray_menu = _capture_menu_update
+
+    app.switch_preset("English")
+
+    assert app.backend.restart_calls == 0
+    assert app._preset_menu_last_sync_ts == 0.0
+    assert menu_updates == ["English"]
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved["refine_preset"] == "English"

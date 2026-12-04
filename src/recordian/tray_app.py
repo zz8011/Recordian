@@ -225,6 +225,7 @@ class TrayApp:
     def _invalidate_config_cache(self) -> None:
         self._config_cache = None
         self._config_cache_mtime = 0.0
+        self._preset_menu_last_sync_ts = 0.0
 
     def _on_backend_state_change(self, running: bool, status: str, detail: str) -> None:
         """线程安全的状态更新回调"""
@@ -799,6 +800,7 @@ class TrayApp:
             apply_now=True,
             restart_callback=lambda: self.root.after(0, self.backend.restart),
         )
+        self._invalidate_config_cache()
         self.events.put({"event": "log", "message": f"已切换到 {preset_name} preset（{effect_label(effect)}）"})
         self._update_tray_menu()
 
