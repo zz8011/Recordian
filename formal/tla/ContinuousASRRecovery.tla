@@ -120,13 +120,19 @@ PushTransientDrop ==
                       /\ UNCHANGED <<pendingFrames, consecutiveFailures, cancelSet, eof,
                                      busyEncountered, lostPartial, danglingSocketOnAbort,
                                      recoveredWhileCancelled>>
-       ELSE \* Pre-fix: abort immediately on transient push drop and discard partial
-            /\ phase' = "done_uncertain"
-            /\ socketState' = "closed"
-            /\ lostPartial' = (lostPartial \/ partialBuffered)
-            /\ UNCHANGED <<pendingFrames, heldHasPartial, partialBuffered,
-                           consecutiveFailures, cancelSet, eof, busyEncountered,
-                           danglingSocketOnAbort, recoveredWhileCancelled>>
+       ELSE \* Pre-fix: no cancel guard on transient drop, and abort drops partial
+            /\ IF cancelSet
+               THEN /\ socketState' = "closed"
+                    /\ recoveredWhileCancelled' = TRUE
+                    /\ UNCHANGED <<phase, pendingFrames, heldHasPartial, partialBuffered,
+                                   consecutiveFailures, cancelSet, eof, busyEncountered,
+                                   lostPartial, danglingSocketOnAbort>>
+               ELSE /\ phase' = "done_uncertain"
+                    /\ socketState' = "closed"
+                    /\ lostPartial' = (lostPartial \/ partialBuffered)
+                    /\ UNCHANGED <<pendingFrames, heldHasPartial, partialBuffered,
+                                   consecutiveFailures, cancelSet, eof, busyEncountered,
+                                   danglingSocketOnAbort, recoveredWhileCancelled>>
 
 FinishTransientError ==
     /\ phase = "streaming"

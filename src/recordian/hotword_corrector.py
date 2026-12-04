@@ -58,6 +58,8 @@ _NEGATION_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+)*|[一-鿿]{1,8})"
 )
 _BATCH_PROTECTED_DELIMS = frozenset("`_(:/.@ \t\r\n")
+_BATCH_CJK_NUM_CHARS = frozenset("零〇一二两三四五六七八九十百千万亿")
+_BATCH_NEGATION_CHARS = frozenset("不要是没有可以会能并未别")
 
 
 def _overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
@@ -777,15 +779,9 @@ def _dst_safe_for_batch(src: str, dst: str) -> bool:
     # Adjacent replacement edges only affect mixed-script ASCII neighbors if dst alters ASCII boundary class.
     if _ascii_word_char(dst[0]) != _ascii_word_char(src[0]) or _ascii_word_char(dst[-1]) != _ascii_word_char(src[-1]):
         return False
-    return (
-        not _CJK_NUM_RE.search(dst)
-        and not _NEGATION_RE.search(dst)
-        and "不" not in dst
-        and "没" not in dst
-        and "别" not in dst
-        and not dst.startswith(("w", "W"))
-        and not src.isspace()
-    )
+    if any(ch in _BATCH_CJK_NUM_CHARS or ch in _BATCH_NEGATION_CHARS for ch in dst):
+        return False
+    return not dst.lower().startswith(("http", "www")) and not src.isspace()
 
 
 @lru_cache(maxsize=64)
@@ -826,6 +822,7 @@ def _replace_outside_protected(
         if needle not in haystack:
             continue
 
+        use_batch = batch_mode and "@" not in updated
         batch_edits: list[tuple[int, int]] = []
         search_from = 0
         while True:
@@ -861,7 +858,7 @@ def _replace_outside_protected(
             if blocked:
                 search_from = index + 1
                 continue
-            if batch_mode:
+            if use_batch:
                 batch_edits.append((index, end))
                 changes.append((actual, dst))
                 search_from = end

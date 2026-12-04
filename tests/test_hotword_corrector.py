@@ -329,7 +329,14 @@ def test_indexed_hotwords_exact_oracle_equivalence() -> None:
 
     # Transposition trap (abcde vs bcdea must not match under edit=1), overlapping spans, tie-breaks, chained aliases
     edge_hws = ["AbcdeF", "BcdeaF", "Recordian", "OpenClaw", "TargetX", "Target", "Codex", "GitHub", "AlphaBeta", "AlphaBete"]
-    edge_reps = [("recodian", "Recordian"), ("clawd的c", "Claude"), ("foo", "BAR"), ("BAR", "Baz"), ("claw的opus", "Claude的Opus")]
+    edge_reps = [
+        ("recodian", "Recordian"),
+        ("clawd的c", "Claude"),
+        ("foo", "BAR"),
+        ("BAR", "Baz"),
+        ("claw的opus", "Claude的Opus"),
+        ("坏坏", "并未"),
+    ]
     samples = [
         "用 bcdeaf 和 abcdef，不要 abcdef，foo_123.45 还有 https://Recordian.dev",
         "试试 target 和 targte 和 alphabeta，以及 clawd的cli 与 clawd的c",
@@ -337,7 +344,34 @@ def test_indexed_hotwords_exact_oracle_equivalence() -> None:
         "send to codex 123 open claw and open_claw plus check the codes",
     ]
     rng = random.Random(42)
-    toks = ["abcdef", "bcdeaf", "abcdefx", "acdef", "recodian", "Target", "target", "targtx", "githup", "githu", "githuppp", "open", "claw", "codex", "foo", "clawd的c", "claw的opus5.5", "不要", "123.45", "`Target`", "https://foo.bar/Target", "a_b_c", "中文", "，", " "]
+    toks = [
+        "abcdef",
+        "bcdeaf",
+        "abcdefx",
+        "acdef",
+        "recodian",
+        "Target",
+        "target",
+        "targtx",
+        "githup",
+        "githu",
+        "githuppp",
+        "open",
+        "claw",
+        "codex",
+        "foo",
+        "clawd的c",
+        "claw的opus5.5",
+        "不要",
+        "坏坏",
+        "123.45",
+        "`Target`",
+        "https://foo.bar/Target",
+        "a_b_c",
+        "中文",
+        "，",
+        " ",
+    ]
     for _ in range(150):
         samples.append("".join(rng.choices(toks, k=rng.randint(4, 18))))
 
@@ -382,3 +416,14 @@ def test_fenced_block_followed_by_inline_backticks_stays_protected() -> None:
     )
     assert corrected == text
     assert changes == []
+
+
+def test_batch_replacement_respects_newly_created_protected_spans() -> None:
+    out1, ch1 = correct_hotwords("坏坏坏坏", [], replacements=[("坏坏", "并未")])
+    assert (out1, ch1) == ("并未坏坏", [("坏坏", "并未")])
+
+    out2, ch2 = correct_hotwords("并好好", [], replacements=[("好", "未")])
+    assert (out2, ch2) == ("并未好", [("好", "未")])
+
+    out3, ch3 = correct_hotwords("x://foo-x", [], replacements=[("x", "http")])
+    assert (out3, ch3) == ("http://foo-x", [("x", "http")])

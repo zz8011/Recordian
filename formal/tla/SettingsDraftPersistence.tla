@@ -81,7 +81,7 @@ EditNanNumericField ==
 
 EditSecretKey ==
     /\ draftDirty' = TRUE
-    /\ secretInOrdinaryValues' = FALSE
+    /\ secretInOrdinaryValues' = ~FixEnabled
     /\ restartDispatched' = FALSE
     /\ persistOutcome' = "none"
     /\ UNCHANGED <<dictationStatus, draftValue, effectRequired, persistedValue,
