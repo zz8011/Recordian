@@ -1,70 +1,45 @@
-# Recordian
-
 <div align="center">
 
-<img src="assets/logo.png" width="150" height="150" alt="Recordian Logo"/>
+<img src="assets/logo.png" width="144" height="144" alt="Recordian Logo"/>
 
-### Linux 优先的智能语音输入助手
+# Recordian
 
-本地 ASR + 文本精炼 + 全局热键 + 可选语音唤醒
+**Linux 优先的本地流式语音输入与热词纠错引擎**
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
+[![Rust Native Core](https://img.shields.io/badge/Native_Core-Rust_ABI1-orange.svg)](native/recordian-core/Cargo.toml)
+[![TLA+ Verified](https://img.shields.io/badge/TLA%2B-7_Specs-brightgreen.svg)](formal/tla/run_tlc.sh)
+[![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)](https://www.linux.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux-orange.svg)](https://www.linux.org/)
 
 </div>
 
-## 项目简介
+Recordian 面向 Linux 桌面语音输入场景，将流式语音识别、热词纠错、口语规范化、可选二轮文本精炼与本地 Agent 触发整合于本地优先的工作流中，兼顾低延迟上屏、隐私边界与状态机可靠性。
 
-Recordian 面向 Linux 桌面语音输入场景，核心目标是把常用语音输入流程留在本地完成：
+## 核心能力
 
-- 本地或 HTTP ASR 识别
-- 可选二轮文本精炼
-- 全局热键触发录音
-- 托盘常驻与波形动画
-- 可选语音唤醒、主人声纹校验
-- 自动词库与自定义 Preset
+- **本地流式 ASR**：支持本机 Confucius4-R2T2 流式服务（GGUF Q4 CUDA / vLLM，默认 `ws://127.0.0.1:8321/asr_stream_api_v1`）、`Qwen3-ASR` 与 HTTP OpenAI 兼容服务；服务端具备 UTF-8 截断安全解码（`_Utf8SafeGenerateProxy`），客户端支持流中瞬时断开的受限恢复（连续听写最多自动恢复 2 次，遇到 `ConfuciusBusyRejected` 时保持 fail-closed）。
+- **智能输入方式与自动检测 Electron 应用**：支持 `auto`、`auto-fallback`、`fcitx`、`wtype`、`xdotool`、`xdotool-clipboard` 等上屏后端，支持自动检测 Electron 应用（微信、VS Code、Obsidian、Typora、Discord、Slack 等）并自动选路与适配粘贴时序；配合 [`fcitx/recordian-commit`](fcitx/recordian-commit/README.md) 插件实现预编辑（preedit）与最终提交分离。
+- **高性能热词纠错与口语规范化**：采用 SymSpell 1-delete 索引 + 有序二分保护区间 + LRU 拼音索引（510 热词 / 83 替换 / 1,140 字热路径实测 `0.57 ms/次`、`>110x` 加速）；提供幂等口语数字与 URL 点号规范化、重复片段去重；支持 `recordian-lex` 动态词库与按端点 locality 机械约束的隐私分级（`public` / `internal` / `confidential` / `owner_only`）。
+- **可选二轮文本精炼**：统一通过 `local`、`cloud` 或 `llamacpp` 接入，内置 14 套预设提示词（支持在目录内新增 `.md` 文件自动识别），详见 [`src/recordian/presets/README.md`](src/recordian/presets/README.md)。
+- **离线语音唤醒与本地 Agent 面板**：基于 `sherpa-onnx` + WebRTC VAD 实现本地关键词唤醒，可选主人声纹校验；内置本地 Agent 任务面板，支持发现并触发 Hermes 与 Claude Code。
+- **可选 Rust 原生核心与 OpenAI 兼容适配生态**：[`native/recordian-core`](native/recordian-core/Cargo.toml) 负责音频量化、RMS、有界 PCM FIFO 与持久 GIO Fcitx D-Bus 调用（无原生库时自动回退纯 Python）；提供 OpenAI 兼容适配器 [`adapter/confucius_openai_adapter.py`](adapter/README.md)（`:8391`）与 [`server/confucius_openai_bridge.py`](server/README-confucius.md)（`:8322`）。
 
-## 核心功能
+## 架构概览
 
-- **本地 ASR**：默认集成 `Qwen3-ASR` 流程，支持 GPU；也可接入 HTTP 云服务和本机 Confucius4-R2T2 流式服务。
-- **文本精炼**：支持 `local`、`cloud`、`llamacpp` 三种精炼后端。
-- **Preset 系统**：内置 14 个文本精炼预设，新增 `.md` 文件即可在托盘菜单里直接看到。
-- **智能输入方式**：支持 `auto` 与 `auto-fallback`，自动检测窗口并选择合适的上屏方式。
-- **自动检测 Electron 应用**：对微信、VS Code、Obsidian、Typora、Discord、Slack 等场景优先走更稳妥的粘贴路径。
-- **连续听写**：一次触发持续识别，按段提交；配合 Fcitx 插件可做到预编辑与最终提交分离。
-- **语音唤醒**：支持「嗨/嘿 + 称呼」唤醒，并可结合主人声纹验证。
+```mermaid
+flowchart LR
+    Capture["采集与触发 (Audio / Hotkey / Wake)"] --> ASR["流式识别 (Confucius / Qwen3 / HTTP)"]
+    ASR --> Post["热词纠错与口语规范化 (SymSpell / Bisect / Lexicon)"]
+    Post --> Optional["可选二轮精炼 / Agent (Refine / Hermes / Claude Code)"]
+    Optional --> Commit["上屏提交 (Fcitx5 Preedit / Auto-Fallback → Active App)"]
+```
 
-## 设置窗口
+## 安装与快速开始
 
-从托盘菜单打开「设置」。窗口沿用 GTK 3，以 Omarchy Labra 配色、细边框和侧栏导航呈现十个页面：
+### 1. 系统依赖
 
-| 页面 | 当前可编辑范围 |
-| --- | --- |
-| 偏好设置 | 开机自启，以及常用设置入口 |
-| 日常听写 | 触发方式、麦克风与语言下拉、流式上屏、自动回车 |
-| 文字与输入 | 输入后端、多行常用词与显式替换；独立工具管理自动词库 |
-| 识别服务 | Confucius / Qwen / HTTP 来源、对应服务地址或本机模型与设备、超时 |
-| 文字润色 | 启用开关、统一 API 地址和 Key、模型识别与可输入的下拉选择 |
-| 快捷键 | PTT、开关和结束键、触发间隔 |
-| 语音唤醒与声纹 | 唤醒前缀、称呼、静音结束时间、声纹验证开关及同风格注册向导 |
-| Agent | 功能与唤醒入口开关、独立实例配置、本机程序发现；支持 Hermes 和 Claude Code |
-| 录音参数 | 采集后端、采样率、声道、单次录音时长 |
-| 运行与诊断 | 预热、诊断、润色样本开关和配置检查 |
-
-修改先留在窗口草稿，点击「保存设置」才写入配置；保存只合并修改过的字段，保留未更改的密钥和配对信息。「恢复默认」只修改表单显示字段，仍需保存才生效。开机自启只改变下次登录行为，不启动或停止当前进程；未检测到可配置的桌面服务时该开关不可用。
-
-麦克风刷新只枚举设备，不打开麦克风。枚举在后台运行，同时最多一个任务；刷新期间按钮显示「正在刷新…」，后端切换合并为最新请求。取消修改或恢复默认会同步恢复对应后端的选项，暂时断开的已配置设备仍显示并保留，不会被自动换成其他设备。
-
-本机和远端润色使用同一 API 配置入口；旧的进程内模型配置保留，只有明确点击迁移才改用 API。模型识别只读取模型列表，不执行推理、下载模型或验证所选模型的润色能力。远程粘贴暂不显示，其旧配置保留。Agent 发现只检查可执行文件路径，尚无执行适配的 CLI 置灰，不会启动它们。
-
-GTK 3 是当前设置窗口的界面依赖，不表示功能缺失或需要迁移到 GTK 4。测试环境中 Python 3.14 / PyGObject 的 asyncio 弃用提示来自兼容层，与偏好页开关无关；开关以现有配置和服务能力为准。声纹注册需用户明确开始，VAD 和模型路径等未显示参数保留在配置文件中。
-
-## 安装
-
-### 1. 安装系统依赖
-
-`install.sh` 会检查这些依赖；也可以先手动安装：
+在 Debian / Ubuntu 上安装桌面托盘、上屏与通知依赖：
 
 ```bash
 sudo apt-get update
@@ -77,13 +52,17 @@ sudo apt-get install -y \
   libnotify-bin
 ```
 
-如果你在 Wayland 下希望使用键盘模拟输入，再额外安装：
+若在 Wayland 下使用键盘模拟上屏，请额外安装 `wtype`：
 
 ```bash
 sudo apt-get install -y wtype
 ```
 
-### 2. 克隆并安装
+> Omarchy / Arch 环境部署请参考 [`docs/OMARCHY-SETUP.zh-CN.md`](docs/OMARCHY-SETUP.zh-CN.md)。
+
+### 2. 一键安装与手动安装
+
+一键安装脚本会创建启用 `--system-site-packages` 的 `.venv`、安装桌面常用依赖并生成桌面启动器与 `recordian-launch.sh`：
 
 ```bash
 git clone https://github.com/zz8011/Recordian.git
@@ -91,49 +70,28 @@ cd Recordian
 ./install.sh
 ```
 
-安装脚本会创建 `.venv`、安装 Python 依赖、创建桌面启动器，并生成本地 `recordian-launch.sh`。
-
-### 3. 下载 ASR 模型
-
-安装脚本默认**不会**自动拉取大模型。你有两个选择：
+脚本默认不拉取大模型；如需在安装时一并下载外部 ASR 模型（默认 `Qwen/Qwen3-ASR-1.7B`，可用 `--external-model-id` / `--external-model-dir` 覆盖）：
 
 ```bash
 ./install.sh --pull-external-model
 ```
 
-或者手动下载：
-
-```bash
-source .venv/bin/activate
-pip install modelscope
-modelscope download --model Qwen/Qwen3-ASR-0.6B --local_dir ./models/Qwen3-ASR-0.6B
-```
-
-### 4. 手动安装方式
-
-如果你不想使用安装脚本：
+如需手动安装或按需组合功能模块，可使用 `uv` 或 `pip`：
 
 ```bash
 uv sync --extra gui --extra hotkey --extra qwen-asr --extra wake
-```
-
-或：
-
-```bash
+# 或
 pip install -e ".[gui,hotkey,qwen-asr,wake]"
 ```
 
-可用的 extras：`gui`、`hotkey`、`qwen-asr`、`confucius-asr`、`correction`、`wake`、`dev`。
+可选 extras（共 7 个）：`gui`、`hotkey`、`qwen-asr`、`confucius-asr`、`correction`、`wake`、`dev`。
 
-### 5. 可选 Rust 运行时
+### 3. 可选 Rust 原生核心与 Fcitx5 插件
 
-Linux 上可在安装前运行 `python scripts/build_native_core.py`，或在构建 wheel 时设置
-`RECORDIAN_BUILD_NATIVE=1`。共享库负责音频量化、RMS、有界 PCM FIFO 与持久 GIO/Fcitx 调用；
-UI、Agent、纠词和 C++/CUDA 模型仍沿用现有实现，推理调度保留 160 ms。
-未安装库时默认使用 Python；原生部署应显式设置 `RECORDIAN_NATIVE_CORE=required`，
-回滚使用 `RECORDIAN_NATIVE_CORE=python`。构建不会发生在录音回调中。
+- **Rust 原生核心**：在已安装 Rust 工具链的 Linux 环境上，可于安装前运行 `python scripts/build_native_core.py`，或在构建 wheel 时设置 `RECORDIAN_BUILD_NATIVE=1`。运行时未编译原生库会默认回退纯 Python；可通过 `RECORDIAN_NATIVE_CORE=required` 强制启用原生核心，或通过 `RECORDIAN_NATIVE_CORE=python` 强制回退纯 Python。
+- **Fcitx5 插件**：如需使用独立 preedit 预编辑通道与分段提交，请按 [`fcitx/recordian-commit/README.md`](fcitx/recordian-commit/README.md) 编译并安装插件。
 
-## 快速开始
+### 4. 启动与默认热键
 
 启动托盘程序：
 
@@ -141,89 +99,134 @@ UI、Agent、纠词和 C++/CUDA 模型仍沿用现有实现，推理调度保留
 recordian-tray
 ```
 
-默认交互（本机推荐配置，可从托盘「设置 → 快捷键」修改）：
+默认热键交互（可在「设置 → 快捷键」调整，配置落盘至 `~/.config/recordian/hotkey.json`）：
 
-- **右 Ctrl**：按住录音，松开识别并上屏
-- **右 Alt**：点一下开始连续听写，再点一下结束（需要支持分段提交的 Fcitx 插件）
+- **右 Ctrl**：按住说话（PTT），松开后完成识别并上屏
+- **右 Alt**：单次点按开启或结束连续听写（配合 Fcitx5 插件实现分段预编辑与提交）
 - **Ctrl+Alt+Q**：退出后台守护进程
-- 托盘右键：打开设置、切换精炼预设、管理自动词库
 
-首次启动时，即使还没有配置文件，也可以直接运行。配置保存后会写入：
+## 设置窗口
 
-```text
-~/.config/recordian/hotkey.json
-```
+从托盘右键菜单进入「设置」，GTK 3 原生窗口提供 10 个分类页面：
 
-## 命令
+| 页面 | 配置范围 |
+| --- | --- |
+| 偏好设置 | 开机自启与常用设置入口 |
+| 日常听写 | 触发方式、麦克风选择、识别语言、流式上屏与自动回车 |
+| 文字与输入 | 上屏后端、常用词与显式替换规则 |
+| 识别服务 | Confucius / Qwen / HTTP 服务来源、连接地址、本机模型与超时 |
+| 文字润色 | 统一 API 地址与密钥配置、模型列表识别、预设与开关 |
+| 快捷键 | PTT、连续听写开关、结束热键与触发冷却间隔 |
+| 语音唤醒与声纹 | 唤醒前缀与称呼、静音结束阈值、主人声纹开关与注册向导 |
+| Agent | Agent 与唤醒入口开关、本机程序发现（支持 Hermes 与 Claude Code） |
+| 录音参数 | 采集后端、采样率、声道与单次录音时长 |
+| 运行与诊断 | 预热、诊断日志、润色样本开关与配置校验 |
+
+设置修改保留在窗口草稿中，「恢复默认」仅刷新草稿视图；点击保存时仅对变更字段做差异合并，并以原子写入（`0600` 权限，保留已有密钥与配对信息）写回配置文件。
+
+## 命令行工具与常用命令
+
+`pyproject.toml` 注册的 7 个命令行入口如下：
 
 | 命令 | 作用 |
 | --- | --- |
-| `recordian-tray` | 托盘 GUI，日常入口 |
-| `recordian-hotkey-dictate` | 热键守护进程，用 `--config-path` 指定 JSON 配置 |
-| `recordian` | 单次 WAV 文件识别（`--wav`），不读 `--config-path` |
-| `recordian-linux-dictate` | 命令行听写：按固定时长录音（`--duration`）后识别并提交，可指定输入设备与 ASR 后端 |
-| `recordian-agent` | 本地 Agent 任务面板 |
+| `recordian-tray` | 托盘 GUI，日常交互主入口 |
+| `recordian-hotkey-dictate` | 热键守护进程，支持 `--config-path` 加载指定 JSON 配置 |
+| `recordian` | 单次音频文件识别（`--wav`） |
+| `recordian-linux-dictate` | 命令行听写，按 `--duration` 录音后识别并提交 |
+| `recordian-agent` | 本地 Agent 任务面板（`open` / `status`） |
 | `recordian-remote-paste-agent` | 远程粘贴 Agent |
-| `recordian-wake-diagnose` | 检查语音唤醒配置与模型状态 |
-| `recordian-vllm-realtime-probe` | 探测本机 vLLM `/v1/realtime` 是否支持边发边出字 |
+| `recordian-lex` | 动态词库管理与查询（`status` / `add` / `fix` / `block` / `unblock` / `search` / `clean-auto`） |
 
-常用调用：
+常用调用示例：
 
 ```bash
-# 用已保存的设置启动热键守护进程
+# 使用已保存配置启动热键守护进程
 recordian-hotkey-dictate --config-path "$HOME/.config/recordian/hotkey.json"
 
-# 本机 Confucius4-R2T2 流式 ASR 服务（完整参数见 server/README-confucius.md）
-python server/confucius_streaming_server.py --model-dir /path/to/Confucius4-R2T2 --r2t2-source /path/to/checkout
+# 启动本机 Confucius4-R2T2 流式 ASR 服务（完整参数见 server/README-confucius.md）
+python server/confucius_streaming_server.py \
+  --model-dir /path/to/Confucius4-R2T2 \
+  --r2t2-source /path/to/Confucius4-R2T2
 
-# 检查语音唤醒配置与模型状态
-recordian-wake-diagnose
+# 启动 OpenAI 兼容适配器（默认监听 127.0.0.1:8391，详见 adapter/README.md）
+python adapter/confucius_openai_adapter.py
 
-# 用 WAV 探测本机 vLLM /v1/realtime 是否真的支持边发边出字
-recordian-vllm-realtime-probe --wav /path/to/sample.wav --model Qwen3-ASR-0.6B --url http://127.0.0.1:8000
+# 管理动态词库与显式纠错规则
+recordian-lex status
+recordian-lex fix "本理论→本体论" --contextual --meaning "知识图谱项目术语"
 ```
 
-如果 vLLM 实例支持 realtime，`recordian-vllm-realtime-probe` 会把增量转写直接打印到标准输出；如果握手阶段就返回 `HTTP 403`，通常表示当前实例没有真正启用 `/v1/realtime`，或者所加载模型不支持 realtime。
+## 核心配置项
 
-## 主要配置项
-
-配置文件为 `~/.config/recordian/hotkey.json`。下表中的「默认」指程序内置默认值；热键类项的默认值来自本机推荐配置（`recommended_profile.py`）：
+主配置文件位于 `~/.config/recordian/hotkey.json`，关键字段如下：
 
 | 配置项 | 说明 |
 | --- | --- |
-| `hotkey` | PTT 触发键，默认 `<ctrl_r>` |
-| `toggle_hotkey` | 连续听写开关键，推荐配置 `<alt_r>` |
-| `exit_hotkey` | 退出守护进程，推荐配置 `<ctrl>+<alt>+q` |
-| `asr_provider` | `qwen-asr`（默认）/ `http-cloud` / `confucius-asr` |
-| `commit_backend` | `auto`（默认）/ `auto-fallback` / `fcitx` / `wtype` / `xdotool` / `xdotool-clipboard` / `stdout` / `none` |
-| `enable_text_refine` | 是否启用二轮文本精炼 |
-| `refine_provider` | `local`（默认）/ `cloud` / `llamacpp` |
-| `refine_preset` | 使用的精炼预设名（不含 `.md`），默认 `default` |
-| `enable_auto_lexicon` | 自动词库开关 |
-| `enable_voice_wake` | 语音唤醒开关 |
+| `hotkey` | PTT 按住说话触发键（默认 `<ctrl_r>`） |
+| `toggle_hotkey` | 连续听写开关键（推荐 `<alt_r>`） |
+| `exit_hotkey` | 退出守护进程快捷键（推荐 `<ctrl>+<alt>+q`） |
+| `asr_provider` | 识别后端：`qwen-asr`（默认）/ `http-cloud` / `confucius-asr` |
+| `commit_backend` | 上屏后端：`auto`（默认）/ `auto-fallback` / `fcitx` / `wtype` / `xdotool` / `xdotool-clipboard` / `stdout` / `none` |
+| `enable_text_refine` | 是否开启二轮文本精炼 |
+| `refine_provider` | 精炼后端：`local`（默认）/ `cloud` / `llamacpp` |
+| `refine_preset` | 精炼预设名（不含 `.md`，默认 `default`） |
+| `enable_auto_lexicon` | 自动词库学习开关（默认开启） |
+| `enable_voice_wake` | 离线语音唤醒开关 |
 
-## 文档
+配置示例参考：[`examples/hotkey.confucius-asr.local.json`](examples/hotkey.confucius-asr.local.json)（本机 Confucius 流式听写）、[`examples/hotkey.http-cloud.local-vllm.json`](examples/hotkey.http-cloud.local-vllm.json)（本地 vLLM HTTP + 唤醒与声纹）。
 
-完整文档索引见 [`docs/README.md`](docs/README.md)。常用入口：
+## 质量保障与形式化验证
+
+Recordian 使用 TLA+ 模型检验、缩减属性测试（shrinking property tests）与状态机不变量回归门禁保障并发与协议边界正确性。
+
+### TLA+ 形式化验证（7 套模型）
+
+模型与运行脚本位于 [`formal/tla/run_tlc.sh`](formal/tla/run_tlc.sh)：
+
+- `RecordingController`：采集锁、热键触发、输出静音与唤醒协调状态机
+- `RealtimeCommitLifecycle`：短句 / 连续流式识别、Fcitx5 预编辑会话与后处理提交生命周期
+- `ConfuciusWireProtocol`：Confucius v1 WebSocket 客户端与服务端线协议契约
+- `StreamingCorrection`：流式热词/语气词纠错后台仲裁与代际/纪元栅栏
+- `TrayBackendAgentUI`：托盘事件队列代数、后端重启、Agent 采集与辅助浮窗生命周期
+- `ContinuousASRRecovery`：流中瞬时断线受限恢复与服务端 UTF-8 边界代理
+- `SettingsDraftPersistence`：设置草稿数值解析、校验与原子持久化契约
+
+```bash
+# 全状态空间验证所有 7 套修复后模型（期望 0 violations）
+./formal/tla/run_tlc.sh --verify
+
+# 在修复前模型上复现具体 TLC 反例（FixEnabled = FALSE）
+./formal/tla/run_tlc.sh --prove-bugs
+```
+
+### 测试、静态检查与文档校验
+
+```bash
+# 离线单测、缩减属性测试（tests/test_bug_properties.py）与 TLA+ 回归门禁
+uv run --frozen --extra dev pytest -m "not integration" --basetemp=/tmp/rec-t -q
+
+# 代码风格与静态类型检查
+uv run --frozen --extra dev ruff check src/ tests/
+uv run --frozen --extra dev mypy src/recordian --ignore-missing-imports --no-strict-optional
+
+# 文档关键词校验
+uv run --frozen --extra dev python tests/verify_docs.py
+```
+
+## 文档索引与许可证
+
+完整索引见 [`docs/README.md`](docs/README.md)：
 
 - 用户手册：[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
-- 快速参考：[`docs/QUICK-REFERENCE.md`](docs/QUICK-REFERENCE.md)
-- 故障排查：[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
-- Preset 说明：[`presets/README.md`](presets/README.md)
-- 版本历史：[`CHANGELOG.md`](CHANGELOG.md)
+- 一页速查：[`docs/QUICK-REFERENCE.md`](docs/QUICK-REFERENCE.md)
+- 本机 Confucius 日常使用：[`docs/DESKTOP-QUICKSTART.zh-CN.md`](docs/DESKTOP-QUICKSTART.zh-CN.md)
+- Omarchy 桌面环境适配：[`docs/OMARCHY-SETUP.zh-CN.md`](docs/OMARCHY-SETUP.zh-CN.md)
+- 故障排查与降级链：[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+- PyGObject 虚拟环境说明：[`docs/VENV_SETUP.md`](docs/VENV_SETUP.md)
+- 状态词汇与架构备忘：[`docs/STATE-MACHINES.zh-CN.md`](docs/STATE-MACHINES.zh-CN.md)
+- 服务端与适配器：[`server/README.md`](server/README.md) · [`server/README-confucius.md`](server/README-confucius.md) · [`adapter/README.md`](adapter/README.md)
+- Fcitx5 流式插件与精炼预设：[`fcitx/recordian-commit/README.md`](fcitx/recordian-commit/README.md) · [`src/recordian/presets/README.md`](src/recordian/presets/README.md)
+- 更新日志：[`CHANGELOG.md`](CHANGELOG.md)
 
-专项文档：
-
-- 本地 vLLM/OpenAI 兼容 ASR 配置示例：[`examples/hotkey.http-cloud.local-vllm.json`](examples/hotkey.http-cloud.local-vllm.json)
-- 本机 Confucius4-R2T2 流式 ASR：服务与实测限制见 [`server/README-confucius.md`](server/README-confucius.md)，配置示例 [`examples/hotkey.confucius-asr.local.json`](examples/hotkey.confucius-asr.local.json)（PTT：`Ctrl_R` 按住录音、松开结束；服务端单会话音频上限默认 30 秒，超限显式报错而非截断）
-- Fcitx 输入法插件（预编辑/提交）：构建与安装见 [`fcitx/recordian-commit/README.md`](fcitx/recordian-commit/README.md) 与 `fcitx/recordian-commit/build.sh`；改动后需按该文档重载 Fcitx 生效
-
-## 说明
-
-- X11 环境下体验通常更完整；Wayland 建议准备 `wtype` 作为输入后端。
-- 托盘菜单会自动读取 `presets/` 目录中的文本精炼预设文件；新增 `.md` 文件后可直接在菜单里看到。
-- `auto-fallback` 会在主输入方式失败时按降级链继续尝试，适合复杂桌面环境。
-
-## 许可证
-
-MIT License，详见 [`LICENSE`](LICENSE)。
+本项目遵循 [MIT License](LICENSE) 开源许可。
