@@ -320,6 +320,25 @@ def strip_prompt_echo(text: str, prompt_terms: Sequence[str], *, system_prompt: 
     return "".join(out_parts)
 
 
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _order_prompt_hotwords(normalized: list[str]) -> list[str]:
+    """Place CJK terms before ASCII-only terms in mixed lists.
+
+    Confucius4-R2T2 in ``language=auto`` mode commits its language token on
+    chunk 0. When several pure-ASCII hotwords lead ``system_prompt``, chunk 0
+    can flip to ``language English`` and translate subsequent Chinese speech.
+    Pure-CJK and pure-ASCII lists keep their exact original order.
+    """
+    cjk = [term for term in normalized if _contains_cjk(term)]
+    if not cjk or len(cjk) == len(normalized):
+        return normalized
+    other = [term for term in normalized if not _contains_cjk(term)]
+    return cjk + other
+
+
 def compose_system_prompt(
     base_context: str,
     hotwords: list[str],
@@ -340,7 +359,7 @@ def compose_system_prompt(
     trailing hotwords dropped.
     """
     composer = ASRContextComposer(base_context, max_hotwords=max_hotwords)
-    normalized = composer.normalize_hotwords(hotwords)
+    normalized = _order_prompt_hotwords(composer.normalize_hotwords(hotwords))
     hotword_line = ", ".join(normalized)
     base = composer.base_context
     if hotword_line:
@@ -1149,15 +1168,16 @@ class ConfuciusASRProvider(ASRProvider):
         # keeps the real committed context separately in
         # ``continuous_dictation.build_corrector``, so nothing is lost here.
         del prefix_context  # ignored on purpose; see comment above
+        ordered_hotwords = _order_prompt_hotwords(ASRContextComposer(self.context, max_hotwords=64).normalize_hotwords(hotwords))
         session = ConfuciusRealtimeSession(
             ws_url=self.endpoint,
             api_key=self.api_key,
             language=self._header_language(),
-            system_prompt=compose_system_prompt(self.context, hotwords),
+            system_prompt=compose_system_prompt(self.context, ordered_hotwords),
             timeout_s=self.timeout_s,
             use_vad=self.use_vad,
             ws_module=self._ws_module,
-            prompt_hotwords=hotwords,
+            prompt_hotwords=ordered_hotwords,
         )
         session.start(cancel_event=cancel_event)
         return session

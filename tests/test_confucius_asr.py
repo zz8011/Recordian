@@ -126,6 +126,32 @@ class TestComposeSystemPrompt:
         assert "热词参考" not in prompt
         assert prompt == "Alpha, Beta, Gamma"
 
+    def test_mixed_cjk_and_ascii_hotwords_place_cjk_first(self):
+        prompt = compose_system_prompt("", ["Colab", "CFLNX", "Orca", "万有戏", "北冥引擎"])
+        assert prompt == "万有戏, 北冥引擎, Colab, CFLNX, Orca"
+        assert compose_system_prompt("", ["Alpha", "Beta", "Gamma"]) == "Alpha, Beta, Gamma"
+
+    def test_start_realtime_session_orders_prompt_and_strips_echo_in_cjk_first_order(self):
+        captured: dict[str, object] = {}
+
+        class FakeSession:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def start(self, cancel_event=None):
+                captured["started"] = True
+
+        orig_cls = sys.modules["recordian.providers.confucius_asr"].ConfuciusRealtimeSession
+        try:
+            sys.modules["recordian.providers.confucius_asr"].ConfuciusRealtimeSession = FakeSession  # type: ignore[misc]
+            provider = ConfuciusASRProvider("ws://127.0.0.1:8321")
+            provider.start_realtime_session(hotwords=["Colab", "CFLNX", "万有戏", "北冥引擎", "本体论"])
+        finally:
+            sys.modules["recordian.providers.confucius_asr"].ConfuciusRealtimeSession = orig_cls  # type: ignore[misc]
+
+        assert captured["system_prompt"] == "万有戏, 北冥引擎, 本体论, Colab, CFLNX"
+        assert captured["prompt_hotwords"] == ["万有戏", "北冥引擎", "本体论", "Colab", "CFLNX"]
+
 
 class TestStripPromptEcho:
     def test_strips_labeled_echo_including_truncated_tail(self):
