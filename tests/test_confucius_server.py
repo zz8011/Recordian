@@ -1051,3 +1051,45 @@ def test_native_debug_prompts_are_not_logged(srv, monkeypatch, capsys):
     cleanup[0]()
     assert len(callbacks) == 4
     assert not callbacks[-1] and not callbacks[-2]
+
+
+def test_utf8_safe_generate_proxy_recovers_by_adjusting_max_tokens(srv):
+    from types import SimpleNamespace
+
+    seen_budgets = []
+
+    class SplitInner:
+        max_new_tokens = 4
+
+        def generate(self, prompts, sampling_params=None, use_tqdm=False):
+            budget = sampling_params.max_tokens
+            seen_budgets.append(budget)
+            if budget == 8:
+                raise UnicodeDecodeError("utf-8", b"\xe4\xb8", 0, 2, "unexpected end of data")
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="中文恢复")])]
+
+    class ParentModel:
+        def __init__(self):
+            self.model = SplitInner()
+
+    wrapped = srv._install_utf8_safe_generate(ParentModel())
+    assert srv._install_utf8_safe_generate(wrapped).model is wrapped.model  # idempotent
+    out = wrapped.model.generate(["p"], sampling_params=SimpleNamespace(max_tokens=8), use_tqdm=False)
+    assert out[0].outputs[0].text == "中文恢复"
+    assert seen_budgets == [8, 9]
+
+
+def test_utf8_safe_generate_proxy_falls_back_to_empty_when_unrecoverable(srv):
+    from types import SimpleNamespace
+
+    seen_budgets = []
+
+    class BrokenInner:
+        def generate(self, prompts, sampling_params=None, use_tqdm=False):
+            seen_budgets.append(sampling_params.max_tokens)
+            raise UnicodeDecodeError("utf-8", b"\xe4\xb8", 0, 2, "unexpected end of data")
+
+    proxy = srv._Utf8SafeGenerateProxy(BrokenInner())
+    out = proxy.generate(["p"], sampling_params=SimpleNamespace(max_tokens=2), use_tqdm=False)
+    assert out[0].outputs[0].text == ""
+    assert seen_budgets == [2, 3, 4, 5, 6, 1]

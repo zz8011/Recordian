@@ -35,10 +35,18 @@ from .realtime_asr import _pcm_rms, _split_held_tail
 
 _HISTORY_CHARS = 262144
 _PUSH_WAIT_S = 8.0
+_MAX_CONSECUTIVE_ASR_RECOVERIES = 2
 # Per-turn budget for ime_stale rebinds. Fixed on purpose (same spirit as
 # duration_guard): a turn that keeps losing its IME context must still
 # fail closed instead of BeginSession-looping against a hostile editor.
 MAX_IME_REBINDS = 3
+
+
+def _is_recoverable_asr_error(exc: Exception) -> bool:
+    """Return True when a mid-stream ASR socket error may be recovered cleanly."""
+    if type(exc).__name__ == "ConfuciusBusyRejected":
+        return False
+    return type(exc).__name__ == "ConfuciusProtocolError" or isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
 
 def join_raw_tail(held_raw: str, hypothesis: str) -> str:
@@ -131,6 +139,8 @@ def run_continuous_dictation(
     # Keep a bounded full hypothesis for manual recovery independently of
     # the much smaller IME preedit. Never automatically replay this text.
     recovery_text = ""
+    consecutive_asr_failures = 0
+    segment_raw_partial = ""
     # Last RAW snapshot handed to submit(); repeating it must poll for a ready
     # judgment instead of submitting again.
     last_partial_snapshot: str | None = None
@@ -466,6 +476,44 @@ def run_continuous_dictation(
         _note(canonical)
         return True
 
+    def _recover_mid_stream_asr(exc: Exception) -> bool:
+        """Close a failed mid-stream ASR socket and keep capture alive within budget."""
+        nonlocal asr, held_raw, recovery_text, consecutive_asr_failures
+        nonlocal segment_raw_partial, segment_samples, silence_run, last_partial_snapshot
+        if (
+            cancel_event.is_set()
+            or (eof and not pending)
+            or not _is_recoverable_asr_error(exc)
+            or consecutive_asr_failures >= _MAX_CONSECUTIVE_ASR_RECOVERIES
+        ):
+            return False
+        consecutive_asr_failures += 1
+        closing = asr
+        asr = None
+        live["asr"] = None
+        if closing is not None:
+            try:
+                closing.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        if segment_raw_partial:
+            held_raw = join_raw_tail(held_raw, segment_raw_partial)
+            recovery_text = (buffered_canonical + held_raw)[:_HISTORY_CHARS]
+            segment_raw_partial = ""
+        segment_samples = 0
+        silence_run = 0
+        last_partial_snapshot = None
+        on_state(
+            {
+                "event": "log",
+                "message": (
+                    f"continuous_asr_recovered: {type(exc).__name__} "
+                    f"attempt={consecutive_asr_failures}/{_MAX_CONSECUTIVE_ASR_RECOVERIES}"
+                ),
+            }
+        )
+        return True
+
     def _finish_asr() -> str:
         """EOS the current socket and return its RAW final text.
 
@@ -484,9 +532,11 @@ def run_continuous_dictation(
             asr = None
             live["asr"] = None
             return ""
-        result = closing.finish()
-        asr = None
-        live["asr"] = None
+        try:
+            result = closing.finish()
+        finally:
+            asr = None
+            live["asr"] = None
         language = str(getattr(result, "detected_language", "") or "").strip()
         if language:
             worker.detected_language = language
@@ -498,7 +548,7 @@ def run_continuous_dictation(
 
     def _rotate(*, final: bool) -> bool:
         nonlocal held_raw, segment_samples, silence_run, segment_index, ime_idle_samples
-        nonlocal last_display, recovery_text
+        nonlocal last_display, recovery_text, consecutive_asr_failures, segment_raw_partial
         samples = segment_samples
         segment_samples = 0
         silence_run = 0
@@ -508,8 +558,12 @@ def run_continuous_dictation(
         try:
             asr_text = _finish_asr()
         except Exception as exc:  # noqa: BLE001
+            if not final and _recover_mid_stream_asr(exc):
+                return True
             _fail(f"asr_session_failed:{type(exc).__name__}", outcome="uncertain")
             return False
+        consecutive_asr_failures = 0
+        segment_raw_partial = ""
         # finish() blocks: re-check cancellation after it, even at EOF — a
         # controller deadline must never be followed by preedit/commit writes.
         if cancel_event.is_set():
@@ -678,12 +732,15 @@ def run_continuous_dictation(
                 continue
             nbytes = take * bps
             piece = bytes(pending[:nbytes])
-            del pending[:nbytes]
             try:
                 response = _push(piece)
             except Exception as exc:  # noqa: BLE001
+                if _recover_mid_stream_asr(exc):
+                    continue
                 _fail(f"asr_session_failed:{type(exc).__name__}", outcome="uncertain")
                 return
+            del pending[:nbytes]
+            consecutive_asr_failures = 0
             segment_samples += take
             ime_idle_samples += take
             if silence_meter.observe(_pcm_rms(piece)):
@@ -691,6 +748,8 @@ def run_continuous_dictation(
             else:
                 silence_run = 0
             raw_partial = str(response.get("text", "") or "")
+            if raw_partial:
+                segment_raw_partial = raw_partial
             if raw_partial or held_raw:
                 formatter = _ensure_corrector()
                 display = join_raw_tail(held_raw, raw_partial)

@@ -20,9 +20,12 @@ machine without a GPU or the model stack installed.
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import os
 import secrets
+from types import SimpleNamespace
+from typing import Any
 
 SAMPLE_RATE = 16000
 STEP_MS = 160
@@ -280,6 +283,96 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _with_max_tokens(sampling_params: Any, new_max: int) -> Any:
+    """Return a sampling-params copy with updated ``max_tokens``."""
+    if sampling_params is None:
+        return SimpleNamespace(temperature=0.0, max_tokens=new_max, skip_special_tokens=True)
+    try:
+        cloned = copy.copy(sampling_params)
+        cloned.max_tokens = new_max
+        return cloned
+    except Exception:  # noqa: BLE001
+        return SimpleNamespace(
+            temperature=getattr(sampling_params, "temperature", 0.0),
+            max_tokens=new_max,
+            skip_special_tokens=getattr(sampling_params, "skip_special_tokens", True),
+        )
+
+
+class _Utf8SafeGenerateProxy:
+    """Wrap ``model.model.generate`` to recover from mid-UTF-8 native truncation.
+
+    ``qwen3asr_native`` converts C++ ``std::string`` output to Python ``str``
+    using strict UTF-8 decoding. When a small adaptive ``max_tokens`` stops
+    inside a multi-byte UTF-8 character, pybind11 raises ``UnicodeDecodeError``.
+    Retrying nearby ``max_tokens`` budgets (+1..+4 then -1..-3) completes or trims
+    the incomplete character cleanly without terminating the WebSocket session.
+    """
+
+    _recordian_utf8_safe = True
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def generate(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self._inner.generate(*args, **kwargs)
+        except UnicodeDecodeError as first_exc:
+            if "sampling_params" in kwargs:
+                base_params = kwargs["sampling_params"]
+            elif len(args) >= 2:
+                base_params = args[1]
+            else:
+                base_params = None
+
+            base_max = getattr(base_params, "max_tokens", None)
+            if not isinstance(base_max, int) or isinstance(base_max, bool) or base_max <= 0:
+                fallback = getattr(self._inner, "max_new_tokens", None)
+                base_max = (
+                    fallback
+                    if isinstance(fallback, int) and not isinstance(fallback, bool) and fallback > 0
+                    else None
+                )
+
+            if base_max is not None:
+                candidates = [base_max + d for d in (1, 2, 3, 4)] + [
+                    base_max - d for d in (1, 2, 3) if base_max - d >= 1
+                ]
+                for cand_max in candidates:
+                    next_params = _with_max_tokens(base_params, cand_max)
+                    retry_args = list(args)
+                    retry_kwargs = dict(kwargs)
+                    if "sampling_params" in retry_kwargs:
+                        retry_kwargs["sampling_params"] = next_params
+                    elif len(retry_args) >= 2:
+                        retry_args[1] = next_params
+                    else:
+                        retry_kwargs["sampling_params"] = next_params
+                    try:
+                        out = self._inner.generate(*retry_args, **retry_kwargs)
+                        _log(f"recovered native UTF-8 boundary split (max_tokens {base_max}->{cand_max})")
+                        return out
+                    except UnicodeDecodeError:
+                        continue
+
+            _log(f"native UTF-8 decode unrecoverable ({first_exc.reason}); returning empty chunk")
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="")])]
+
+
+def _install_utf8_safe_generate(model: Any) -> Any:
+    """Wrap ``model.model`` with :class:`_Utf8SafeGenerateProxy` idempotently."""
+    inner = getattr(model, "model", None)
+    if inner is not None and callable(getattr(inner, "generate", None)) and not getattr(inner, "_recordian_utf8_safe", False):
+        try:
+            model.model = _Utf8SafeGenerateProxy(inner)
+        except (AttributeError, TypeError):
+            pass
+    return model
+
+
 class StreamingSession:
     """One ASR stream with bounded rollback and forward decode progress.
 
@@ -292,7 +385,7 @@ class StreamingSession:
     ) -> None:
         from recordian.native_core import PcmBuffer
 
-        self.model = model
+        self.model = _install_utf8_safe_generate(model)
         # Pending PCM storage is independent of cumulative admission: retain
         # at most the default 30 s bulk window even for longer sessions. This
         # exceeds a partial first chunk plus the largest admitted frame, while
@@ -822,7 +915,7 @@ def load_model(args):
 
         _configure_gguf_logging()
         constructor = R2T2LlamaASRModel.LlamaHybrid if args.backend == "llama-hybrid" else R2T2LlamaASRModel.LlamaNative
-        return constructor(
+        loaded = constructor(
             processor_path=args.model_dir,
             gguf_dir=args.gguf_dir,
             model_gguf_name=args.gguf_model,
@@ -834,6 +927,7 @@ def load_model(args):
             n_gpu_layers=-1,
             max_new_tokens=4,
         )
+        return _install_utf8_safe_generate(loaded)
     return R2T2ASRModel.LLM(
         model=args.model_dir,
         gpu_memory_utilization=args.gpu_memory_utilization,

@@ -1675,3 +1675,111 @@ def test_controller_cancel_stops_final_particle_request(monkeypatch, at_registra
     assert calls == []
     assert h.session.commits == []
     assert h.session.segments == []
+
+
+def test_mid_stream_transient_protocol_error_during_push_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from recordian.providers.confucius_asr import ConfuciusProtocolError
+
+    _short_segment_settings(monkeypatch)
+
+    class _FlakyPushSession(_FakeASRSession):
+        def __init__(self, fail_on_push: int, partial: str, final_text: str) -> None:
+            super().__init__(final_text=final_text, partial=partial)
+            self._fail_on_push = fail_on_push
+            self._pushes = 0
+
+        def push_audio(self, raw: bytes, *, block: bool = False, timeout_s: float | None = None) -> dict[str, str]:
+            self._pushes += 1
+            if self._pushes == self._fail_on_push:
+                raise ConfuciusProtocolError("1011 UTF-8 decode crash")
+            return super().push_audio(raw, block=block, timeout_s=timeout_s)
+
+    sessions = [
+        _FlakyPushSession(fail_on_push=3, partial="第一部分", final_text="unused"),
+        _FakeASRSession(final_text="第二部分。", partial="第二部分"),
+    ]
+
+    class _Provider:
+        provider_name = "confucius-asr"
+
+        def __init__(self) -> None:
+            self.open_calls = 0
+
+        def start_realtime_session(self, **kwargs):
+            idx = self.open_calls
+            self.open_calls += 1
+            return sessions[idx]
+
+    provider = _Provider()
+    h = _Harness(reader=_Reader(_speech(1.0)), provider=provider)
+    worker = h.run()
+
+    assert provider.open_calls == 2
+    assert h.fatals == []
+    assert worker.outcome == "committed"
+    assert h.session.commits == ["第一部分第二部分。"]
+    assert any("continuous_asr_recovered: ConfuciusProtocolError attempt=1/2" in str(ev.get("message", "")) for ev in h.events)
+
+
+def test_nonfinal_rotate_transient_protocol_error_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from recordian.providers.confucius_asr import ConfuciusProtocolError
+
+    _short_segment_settings(monkeypatch)
+
+    class _FlakyFinishSession(_FakeASRSession):
+        def finish(self) -> SimpleNamespace:
+            raise ConfuciusProtocolError("1011 rotate crash")
+
+    sessions = [
+        _FlakyFinishSession(final_text="", partial="开头内容"),
+        _FakeASRSession(final_text="后续内容。", partial="后续内容"),
+    ]
+
+    class _Provider:
+        provider_name = "confucius-asr"
+
+        def __init__(self) -> None:
+            self.open_calls = 0
+
+        def start_realtime_session(self, **kwargs):
+            idx = self.open_calls
+            self.open_calls += 1
+            return sessions[idx]
+
+    provider = _Provider()
+    h = _Harness(reader=_Reader(_speech(1.5) + _silence(0.4) + _speech(0.8)), provider=provider)
+    worker = h.run()
+
+    assert provider.open_calls == 2
+    assert h.fatals == []
+    assert worker.outcome == "committed"
+    assert h.session.commits == ["开头内容后续内容。"]
+
+
+def test_persistent_protocol_error_exceeding_budget_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from recordian.providers.confucius_asr import ConfuciusProtocolError
+
+    _short_segment_settings(monkeypatch)
+
+    class _AlwaysFailPushSession(_FakeASRSession):
+        def push_audio(self, raw: bytes, *, block: bool = False, timeout_s: float | None = None) -> dict[str, str]:
+            raise ConfuciusProtocolError("persistent server 1011")
+
+    class _Provider:
+        provider_name = "confucius-asr"
+
+        def __init__(self) -> None:
+            self.open_calls = 0
+
+        def start_realtime_session(self, **kwargs):
+            self.open_calls += 1
+            return _AlwaysFailPushSession(final_text="", partial="")
+
+    provider = _Provider()
+    h = _Harness(reader=_Reader(_speech(0.6)), provider=provider)
+    worker = h.run()
+
+    assert provider.open_calls == 3  # initial + 2 recoveries -> 3rd fail closes
+    assert worker.outcome == "uncertain"
+    assert worker.error == "asr_session_failed:ConfuciusProtocolError"
+    assert len(h.fatals) == 1
