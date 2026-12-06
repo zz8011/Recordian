@@ -29,7 +29,7 @@ MAX_SEMIF_TIMEOUT_S = 0.35
 DEFAULT_JEV_TIMEOUT_S = 1.5
 MAX_JEV_TIMEOUT_S = 2.0
 CORRECTION_PROVIDER_CHOICES = ("jev", "semif")
-ASR_PROVIDER_CHOICES = ("qwen-asr", "http-cloud", "confucius-asr", "qwen-asr-service")
+ASR_PROVIDER_CHOICES = ("qwen-asr", "http-cloud", "confucius-asr", "openai-realtime", "qwen-asr-service")
 
 
 def normalize_correction_provider(value: object, *, fallback: str = "jev") -> str:

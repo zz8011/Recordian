@@ -10,6 +10,7 @@ from recordian.recommended_profile import (
     DICTATION_BUSY_STATUSES,
     confucius_endpoint_problem,
     http_cloud_endpoint_problem,
+    openai_realtime_endpoint_problem,
 )
 from recordian.runtime_config import normalize_string_list
 from recordian.setting_effects import SettingEffect, combined_setting_effect
@@ -86,6 +87,12 @@ class SettingsDraft:
             problem = confucius_endpoint_problem(str(self.values.get("asr_realtime_endpoint", "")))
             if problem:
                 errors["asr_realtime_endpoint"] = problem
+        elif provider == "openai-realtime":
+            problem = openai_realtime_endpoint_problem(str(self.values.get("asr_realtime_endpoint", "")))
+            if problem:
+                errors["asr_realtime_endpoint"] = problem
+            if not str(self.values.get("qwen_model", "")).strip():
+                errors["qwen_model"] = "请填写 Realtime 服务使用的模型名"
         elif provider == "http-cloud":
             for key in ("asr_realtime_endpoint", "asr_endpoint"):
                 problem = http_cloud_endpoint_problem(str(self.values.get(key, "")))

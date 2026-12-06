@@ -78,7 +78,7 @@ def language_choices(provider, current="auto"):
     # These two forced-language paths are documented/tested by the packaged
     # Qwen/Confucius provider. HTTP services have no language inventory contract.
     choices = [("auto", "自动识别")]
-    if provider in {"confucius-asr", "qwen-asr"}:
+    if provider in {"confucius-asr", "qwen-asr", "openai-realtime"}:
         choices += [("Chinese", "中文"), ("English", "英语")]
     if current and current not in dict(choices):
         choices.append((current, "已配置 · " + current))

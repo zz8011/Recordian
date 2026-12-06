@@ -151,6 +151,14 @@ def collect_runtime_diagnostics(
                 _add("ASR 模型", "info", model_name or "未配置")
         else:
             _add("ASR 模型", "warn", model_name or "未配置")
+    elif asr_provider == "openai-realtime":
+        from recordian.providers.openai_realtime_asr import sanitize_ws_url
+
+        endpoint = str(normalized.get("asr_realtime_endpoint", "")).strip()
+        model_name = str(normalized.get("qwen_model", "")).strip() or "qwen3-asr-1.7b"
+        safe_ep = sanitize_ws_url(endpoint) if endpoint else "未配置"
+        _add("Realtime 地址", "ok" if endpoint else "warn", safe_ep)
+        _add("ASR 模型", "info", model_name)
     else:
         model_path = str(normalized.get("qwen_model", "")).strip()
         model_exists = bool(model_path) and Path(model_path).exists()

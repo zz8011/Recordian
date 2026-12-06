@@ -306,6 +306,23 @@ def http_cloud_endpoint_problem(realtime_endpoint: str, http_endpoint: str = "")
     return None
 
 
+def openai_realtime_endpoint_problem(realtime_endpoint: str) -> str | None:
+    """Validate an explicit ``ws://`` / ``wss://`` endpoint for OpenAI Realtime ASR."""
+    raw = str(realtime_endpoint or "").strip()
+    if not raw:
+        return "OpenAI Realtime 服务需要填写 ws:// 或 wss:// 实时地址。"
+    if "://" not in raw:
+        return "OpenAI Realtime 实时地址需要以 ws:// 或 wss:// 开头，并写上主机。"
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "OpenAI Realtime 实时地址的主机名无法识别。请检查 IPv6 是否放在方括号里。"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"ws", "wss"}:
+        return f"OpenAI Realtime 只接受 ws:// 或 wss://，当前是 {scheme or '未知'}://。这个自定义地址不会被自动改掉。"
+    return _host_port_problem(parsed)
+
+
 def provider_endpoint_problem(
     provider: str,
     realtime_endpoint: str,
@@ -316,6 +333,8 @@ def provider_endpoint_problem(
         migrated = migrate_confucius_realtime_endpoint(realtime_endpoint)
         candidate = realtime_endpoint if migrated is None else migrated
         return confucius_endpoint_problem(candidate)
+    if token == "openai-realtime":
+        return openai_realtime_endpoint_problem(realtime_endpoint)
     if token == "http-cloud":
         return http_cloud_endpoint_problem(realtime_endpoint, http_endpoint)
     return None
@@ -330,6 +349,12 @@ def endpoint_hints_for_provider(provider: str) -> dict[str, str]:
             ),
             "asr_api_key": "识别服务的访问口令。这里不会生成口令；清空后保存会写成空。",
             "qwen_model": "流式 Confucius 不使用这个模型栏。",
+        }
+    if token == "openai-realtime":
+        return {
+            "asr_realtime_endpoint": "OpenAI Realtime 使用 ws:// 或 wss:// 地址（如 ws://host:port/v1/realtime?intent=transcription）。",
+            "asr_api_key": "Realtime 识别服务的访问口令。留空表示不发送口令。",
+            "qwen_model": "Realtime 服务里的模型名，例如 qwen3-asr-1.7b。",
         }
     if token == "http-cloud":
         return {
@@ -367,6 +392,7 @@ __all__ = [
     "is_stock_stale_realtime_endpoint",
     "merge_recommended_profile",
     "migrate_confucius_realtime_endpoint",
+    "openai_realtime_endpoint_problem",
     "provider_endpoint_problem",
     "recommended_profile_values",
     "status_headline",

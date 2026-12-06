@@ -464,15 +464,22 @@ class NativeSettingsWindow:
             "识别服务",
             "本机流式、本机模型或网络服务。",
             "combo",
-            [("confucius-asr", "流式 Confucius"), ("qwen-asr", "本机 Qwen"), ("http-cloud", "网络识别服务")],
+            [
+                ("confucius-asr", "流式 Confucius"),
+                ("openai-realtime", "OpenAI Realtime 流式"),
+                ("qwen-asr", "本机 Qwen"),
+                ("http-cloud", "网络识别服务"),
+            ],
         )
         s = self.section("asr", "连接与模型")
         self.asr_rows = {}
         self.asr_rows["ws"] = self.row(
-            s, "asr_realtime_endpoint", "实时服务地址", "Confucius 使用 ws/wss；网络识别使用 http/https 或留空。"
+            s, "asr_realtime_endpoint", "实时服务地址", "Confucius / OpenAI Realtime 使用 ws/wss；网络识别使用 http/https 或留空。"
         )
         self.asr_rows["http"] = self.row(s, "asr_endpoint", "HTTP 服务地址", "网络识别请求使用的端点。")
-        self.asr_rows["model"] = self.row(s, "qwen_model", "本机模型", "使用已配置模型；本窗口不执行下载。")
+        self.asr_rows["model"] = self.row(
+            s, "qwen_model", "模型名称 / 路径", "本机 Qwen 路径或 OpenAI Realtime 模型名；本窗口不执行下载。"
+        )
         self.asr_rows["device"] = self.row(
             s,
             "device",
@@ -906,6 +913,8 @@ class NativeSettingsWindow:
                 in (
                     {"ws"}
                     if provider == "confucius-asr"
+                    else {"ws", "model"}
+                    if provider == "openai-realtime"
                     else {"model", "device"}
                     if provider == "qwen-asr"
                     else {"ws", "http"}

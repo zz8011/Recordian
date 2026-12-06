@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .confucius_asr import ConfuciusASRProvider, ConfuciusProtocolError
     from .http_cloud import HttpCloudProvider
     from .llamacpp_text_refiner import LlamaCppTextRefiner
+    from .openai_realtime_asr import OpenAIRealtimeASRProvider, OpenAIRealtimeSession
     from .qwen_asr import QwenASRProvider
     from .qwen_service_asr import QwenServiceASRProvider
     from .qwen_text_refiner import Qwen3TextRefiner
@@ -36,6 +37,8 @@ _LAZY_EXPORTS = {
     "ConfuciusProtocolError": "confucius_asr",
     "HttpCloudProvider": "http_cloud",
     "LlamaCppTextRefiner": "llamacpp_text_refiner",
+    "OpenAIRealtimeASRProvider": "openai_realtime_asr",
+    "OpenAIRealtimeSession": "openai_realtime_asr",
     "QwenASRProvider": "qwen_asr",
     "QwenServiceASRProvider": "qwen_service_asr",
     "Qwen3TextRefiner": "qwen_text_refiner",
@@ -51,6 +54,8 @@ __all__ = [
     "HttpCloudProvider",
     "ConfuciusASRProvider",
     "ConfuciusProtocolError",
+    "OpenAIRealtimeASRProvider",
+    "OpenAIRealtimeSession",
     "QwenASRProvider",
     "QwenServiceASRProvider",
     "Qwen3TextRefiner",

@@ -924,7 +924,7 @@ def lexicon_from_args(args: object) -> tuple[list[str], list[tuple[str, str]]]:
 
 def _active_asr_endpoint(args: object) -> tuple[str, str]:
     provider = str(getattr(args, "asr_provider", "qwen-asr") or "qwen-asr").strip().lower()
-    if provider == "confucius-asr":
+    if provider in {"confucius-asr", "openai-realtime"}:
         endpoint = str(getattr(args, "asr_realtime_endpoint", "") or "").strip()
     elif provider == "qwen-asr-service":
         endpoint = str(getattr(args, "qwen_service_endpoint", "") or "").strip()

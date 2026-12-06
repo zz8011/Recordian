@@ -281,7 +281,7 @@ def add_dictate_args(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument(
         "--asr-provider",
-        choices=["qwen-asr", "http-cloud", "confucius-asr"],
+        choices=["qwen-asr", "http-cloud", "confucius-asr", "openai-realtime"],
         default="qwen-asr",
         help="ASR provider backend",
     )
@@ -593,6 +593,27 @@ def create_provider(args: argparse.Namespace) -> ASRProvider:
             timeout_s=timeout_s,
             language=language,
             context=asr_context,
+        )
+
+    if asr_provider == "openai-realtime":
+        from .providers.openai_realtime_asr import OpenAIRealtimeASRProvider
+
+        realtime_endpoint = str(getattr(args, "asr_realtime_endpoint", "")).strip()
+        api_key = str(getattr(args, "asr_api_key", "")).strip() or None
+        model_name = str(getattr(args, "qwen_model", "") or "").strip() or "qwen3-asr-1.7b"
+        timeout_s = float(getattr(args, "asr_timeout_s", 30) or 30)
+        language = str(getattr(args, "qwen_language", "")).strip()
+        sample_rate = int(getattr(args, "sample_rate", 16000) or 16000)
+        channels = int(getattr(args, "channels", 1) or 1)
+        return OpenAIRealtimeASRProvider(
+            endpoint=realtime_endpoint,
+            api_key=api_key,
+            model_name=model_name,
+            language=language,
+            context=asr_context,
+            timeout_s=timeout_s,
+            input_sample_rate=sample_rate,
+            input_channels=channels,
         )
 
     # Default to Qwen ASR provider
