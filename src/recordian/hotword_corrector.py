@@ -23,6 +23,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from operator import methodcaller
 from typing import Any
 
 # ASCII runs may join words with spaces so multiword hotwords ("vibe
@@ -60,6 +61,10 @@ _NEGATION_RE = re.compile(
 _BATCH_PROTECTED_DELIMS = frozenset("`_(:/.@ \t\r\n")
 _BATCH_CJK_NUM_CHARS = frozenset("零〇一二两三四五六七八九十百千万亿")
 _BATCH_NEGATION_CHARS = frozenset("不要是没有可以会能并未别")
+_ASCII_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_ASCII_LETTER_OR_UNDERSCORE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_MATCH_SPAN = re.Match.span
+_MATCH_SPAN_GROUP1 = methodcaller("span", 1)
 
 
 def _overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
@@ -92,18 +97,19 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 def _protected_spans_with_starts(text: str) -> tuple[list[tuple[int, int]], list[int]]:
     """Return sorted disjoint protected spans paired with their start offsets."""
+    # map(re.Match.span, ...) keeps span extraction in C: this runs on every utterance.
     spans: list[tuple[int, int]] = []
     if "`" in text:
-        spans.extend((m.start(), m.end()) for m in _CODE_FENCE_OR_BACKTICK_RE.finditer(text))
+        spans.extend(map(_MATCH_SPAN, _CODE_FENCE_OR_BACKTICK_RE.finditer(text)))
     if "://" in text or (("." in text) and ("w" in text or "W" in text)):
-        spans.extend((m.start(), m.end()) for m in _URL_RE.finditer(text))
+        spans.extend(map(_MATCH_SPAN, _URL_RE.finditer(text)))
     if "@" in text:
-        spans.extend((m.start(), m.end()) for m in _EMAIL_RE.finditer(text))
+        spans.extend(map(_MATCH_SPAN, _EMAIL_RE.finditer(text)))
     if "_" in text or "(" in text:
-        spans.extend((m.start(), m.end()) for m in _CODE_RE.finditer(text))
-    spans.extend((m.start(), m.end()) for m in _LATIN_NUM_RE.finditer(text))
-    spans.extend((m.start(), m.end()) for m in _CJK_NUM_RE.finditer(text))
-    spans.extend((m.start(1), m.end(1)) for m in _NEGATION_RE.finditer(text))
+        spans.extend(map(_MATCH_SPAN, _CODE_RE.finditer(text)))
+    spans.extend(map(_MATCH_SPAN, _LATIN_NUM_RE.finditer(text)))
+    spans.extend(map(_MATCH_SPAN, _CJK_NUM_RE.finditer(text)))
+    spans.extend(map(_MATCH_SPAN_GROUP1, _NEGATION_RE.finditer(text)))
     merged = _merge_spans(spans)
     return merged, [b for b, _ in merged]
 
@@ -366,31 +372,32 @@ def _correct_ascii_pass_indexed(
     max_ascii_edits: int,
     changes: list[tuple[str, str]],
     protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None,
-) -> tuple[str, bool, tuple[list[tuple[int, int]], list[int]]]:
+    memo: dict[str, str | None] | None = None,
+) -> tuple[str, bool, tuple[list[tuple[int, int]], list[int]] | None]:
+    exact_map = index.exact_map
+    # A verdict depends on (index, max_ascii_edits, surface) only, so resolve each
+    # distinct surface once; repeated words in one utterance never re-run fuzzy matching.
+    seen: dict[str, str | None] = memo if memo is not None else {}
+    surfaces = set(pattern.findall(text))
+    for candidate in surfaces - seen.keys():
+        candidate_key = _hotword_variant_key(candidate)
+        canonical = exact_map.get(candidate_key) if candidate_key else None
+        if canonical is None and max_ascii_edits > 0:
+            canonical = _match_fuzzy_general(index, candidate_key, max_ascii_edits)
+        seen[candidate] = canonical
+    if not any(seen.get(candidate) not in (None, candidate) for candidate in surfaces):
+        return text, False, protected_cache
+
     spans, starts = protected_cache if protected_cache is not None else _protected_spans_with_starts(text)
     replacements: list[tuple[int, int, str]] = []
-    exact_map = index.exact_map
-
-    for match in pattern.finditer(text):
-        start = match.start()
-        end = match.end()
-        if _overlaps_sorted(start, end, spans, starts):
-            continue
+    hits = [m for m in pattern.finditer(text) if seen.get(m.group(0)) not in (None, m.group(0))]
+    for match in hits:
         candidate = match.group(0)
-        candidate_key = _hotword_variant_key(candidate)
-        if not candidate_key:
+        start, end = match.span()
+        if spans and _overlaps_sorted(start, end, spans, starts):
             continue
-        exact_canon = exact_map.get(candidate_key)
-        if exact_canon is not None:
-            if candidate != exact_canon:
-                replacements.append((start, end, exact_canon))
-                changes.append((candidate, exact_canon))
-            continue
-        if max_ascii_edits > 0:
-            fuzzy_canon = _match_fuzzy_general(index, candidate_key, max_ascii_edits)
-            if fuzzy_canon is not None:
-                replacements.append((start, end, fuzzy_canon))
-                changes.append((candidate, fuzzy_canon))
+        replacements.append((start, end, seen[candidate]))
+        changes.append((candidate, seen[candidate]))
 
     if not replacements:
         return text, False, (spans, starts)
@@ -415,12 +422,14 @@ def _correct_ascii_indexed(
     if not index.targets:
         return text
 
+    memo: dict[str, str | None] = {}
     text, changed1, cached = _correct_ascii_pass_indexed(
         text,
         index,
         _ASCII_RUN_RE,
         max_ascii_edits=max_ascii_edits,
         changes=changes,
+        memo=memo,
     )
     if not changed1 and " " not in text:
         return text
@@ -431,6 +440,7 @@ def _correct_ascii_indexed(
         max_ascii_edits=max_ascii_edits,
         changes=changes,
         protected_cache=None if changed1 else cached,
+        memo=memo,
     )
     return text
 
@@ -512,6 +522,10 @@ class PinyinLexiconIndex:
         # (length, masked_pos, remaining_tuple) -> [(term, full_pinyin)]
         self._by_masked: dict[tuple[int, int, tuple[str, ...]], list[tuple[str, tuple[str, ...]]]] = {}
         self._by_fuzzy_exact: dict[tuple[str, ...], list[tuple[str, tuple[str, ...]]]] = {}
+        # first syllable -> hotword lengths starting with it. Exact lookup can only hit
+        # on such a syllable; near-pinyin lookup masks single syllables (incl. the first
+        # one), so the prune in find_span is disabled when near matching is on.
+        self._lengths_by_first: dict[str, list[int]] | None = {} if not allow_near_pinyin else None
 
         for raw in hotwords:
             term = str(raw).strip()
@@ -524,6 +538,8 @@ class PinyinLexiconIndex:
                 continue
             self._order[term] = len(self._order)
             self._by_exact.setdefault(pinyin, []).append(term)
+            if self._lengths_by_first is not None:
+                self._lengths_by_first.setdefault(pinyin[0], []).append(len(term))
             if self._allow_near and _NEAR_PINYIN_MIN_LEN <= len(term) <= _NEAR_PINYIN_MAX_LEN:
                 fuzzy_key = tuple(_fuzzy_pinyin_bucket(s) for s in pinyin)
                 self._by_fuzzy_exact.setdefault(fuzzy_key, []).append((term, pinyin))
@@ -533,10 +549,55 @@ class PinyinLexiconIndex:
                     self._by_masked.setdefault((n, pos, masked), []).append((term, pinyin))
 
         self._lengths = sorted({len(term) for term in self._order}, reverse=True)
+        if self._lengths_by_first is not None:
+            self._lengths_by_first = {syllable: sorted(set(lengths), reverse=True) for syllable, lengths in self._lengths_by_first.items()}
 
     @property
     def empty(self) -> bool:
         return not self._by_exact
+
+    def _scan_run(self, run: str) -> list[tuple[int, int, list[str], list[str]]]:
+        """Candidate windows inside one CJK run as (offset, length, exact, near)."""
+        run_pinyin = _pinyin_sequence_cached(run)
+        if not run_pinyin or len(run_pinyin) != len(run):
+            return []
+        min_len = self._lengths[-1]
+        lengths_by_first = self._lengths_by_first
+        hits: list[tuple[int, int, list[str], list[str]]] = []
+        for offset in range(len(run) - min_len + 1):
+            lengths = self._lengths if lengths_by_first is None else lengths_by_first.get(run_pinyin[offset])
+            if lengths is None:
+                continue
+            for length in lengths:
+                if offset + length > len(run):
+                    continue
+                window = run[offset : offset + length]
+                window_pinyin = run_pinyin[offset : offset + length]
+
+                exact_pool = self._by_exact.get(window_pinyin) or []
+                exact_cands = [t for t in exact_pool if t != window]
+                near_cands: list[str] = []
+                if self._allow_near and _NEAR_PINYIN_MIN_LEN <= length <= _NEAR_PINYIN_MAX_LEN:
+                    seen_near = set(exact_cands) | {window}
+                    # 1) Fuzzy-pinyin equivalent (e.g. zh/z, an/ang, en/eng, in/ing)
+                    fuzzy_key = tuple(_fuzzy_pinyin_bucket(s) for s in window_pinyin)
+                    for term, _tp in self._by_fuzzy_exact.get(fuzzy_key) or ():
+                        if term not in seen_near:
+                            seen_near.add(term)
+                            near_cands.append(term)
+                    # 2) Leave-one-syllable-out acoustically near syllable (e.g. ben-li-lun -> ben-ti-lun)
+                    for pos in range(length):
+                        masked = window_pinyin[:pos] + window_pinyin[pos + 1 :]
+                        for term, tp in self._by_masked.get((length, pos, masked)) or ():
+                            if term in seen_near:
+                                continue
+                            if _syllables_near(window_pinyin[pos], tp[pos]):
+                                seen_near.add(term)
+                                near_cands.append(term)
+
+                if exact_cands or near_cands:
+                    hits.append((offset, length, exact_cands, near_cands))
+        return hits
 
     def find_span(
         self,
@@ -546,69 +607,47 @@ class PinyinLexiconIndex:
     ) -> dict[str, object] | None:
         if not self._by_exact:
             return None
+        min_len = self._lengths[-1]
+        # A run's candidate windows do not depend on where the run sits, so scan each
+        # distinct run once and only walk positions when some run has candidates.
+        run_cache: dict[str, list[tuple[int, int, list[str], list[str]]]] = {}
+        for run in set(_CJK_RUN_RE.findall(text)):
+            if len(run) >= min_len:
+                run_cache[run] = self._scan_run(run)
+        if not any(run_cache.values()):
+            return None
+
         protected: list[tuple[int, int]] | None = None
         starts: list[int] = []
-        min_len = self._lengths[-1]
         for match in _CJK_RUN_RE.finditer(text):
             run = match.group(0)
-            if len(run) < min_len:
+            hits = run_cache.get(run)
+            if not hits:
                 continue
             if protected is None:
                 protected, starts = _protected_spans_with_starts(text)
             origin = match.start()
-            run_pinyin = _pinyin_sequence(run)
-            if not run_pinyin or len(run_pinyin) != len(run):
-                continue
-            for offset in range(len(run) - min_len + 1):
-                for length in self._lengths:
-                    if offset + length > len(run):
-                        continue
-                    start = origin + offset
-                    end = start + length
-                    if _overlaps_sorted(start, end, protected, starts):
-                        continue
-                    window = text[start:end]
-                    window_pinyin = run_pinyin[offset : offset + length]
-
-                    exact_pool = self._by_exact.get(window_pinyin) or []
-                    exact_cands = [t for t in exact_pool if t != window]
-                    near_cands: list[str] = []
-                    if self._allow_near and _NEAR_PINYIN_MIN_LEN <= length <= _NEAR_PINYIN_MAX_LEN:
-                        seen_near = set(exact_cands) | {window}
-                        # 1) Fuzzy-pinyin equivalent (e.g. zh/z, an/ang, en/eng, in/ing)
-                        fuzzy_key = tuple(_fuzzy_pinyin_bucket(s) for s in window_pinyin)
-                        for term, _tp in self._by_fuzzy_exact.get(fuzzy_key) or ():
-                            if term not in seen_near:
-                                seen_near.add(term)
-                                near_cands.append(term)
-                        # 2) Leave-one-syllable-out acoustically near syllable (e.g. ben-li-lun -> ben-ti-lun)
-                        for pos in range(length):
-                            masked = window_pinyin[:pos] + window_pinyin[pos + 1 :]
-                            for term, tp in self._by_masked.get((length, pos, masked)) or ():
-                                if term in seen_near:
-                                    continue
-                                if _syllables_near(window_pinyin[pos], tp[pos]):
-                                    seen_near.add(term)
-                                    near_cands.append(term)
-
-                    if not exact_cands and not near_cands:
-                        continue
-                    if is_eligible is not None and not is_eligible(start, end):
-                        continue
-                    exact_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
-                    near_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
-                    candidates = (exact_cands + near_cands)[:7]
-                    span: dict[str, object] = {
-                        "start": start,
-                        "end": end,
-                        "surface": window,
-                        "candidates": candidates,
-                    }
-                    if self._meanings:
-                        span_meanings = {c: self._meanings[c] for c in candidates if self._meanings.get(c)}
-                        if span_meanings:
-                            span["meanings"] = span_meanings
-                    return span
+            for offset, length, exact_cands, near_cands in hits:
+                start = origin + offset
+                end = start + length
+                if _overlaps_sorted(start, end, protected, starts):
+                    continue
+                if is_eligible is not None and not is_eligible(start, end):
+                    continue
+                exact_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
+                near_cands.sort(key=lambda term: (-int(self._freq.get(term, 0)), self._order[term]))
+                candidates = (exact_cands + near_cands)[:7]
+                span: dict[str, object] = {
+                    "start": start,
+                    "end": end,
+                    "surface": run[offset : offset + length],
+                    "candidates": candidates,
+                }
+                if self._meanings:
+                    span_meanings = {c: self._meanings[c] for c in candidates if self._meanings.get(c)}
+                    if span_meanings:
+                        span["meanings"] = span_meanings
+                return span
         return None
 
 
@@ -647,7 +686,7 @@ def ambiguous_pinyin_span(
     freq_key = tuple(sorted((str(k), int(v)) for k, v in frequencies.items())) if frequencies else ()
     meanings_key = tuple(sorted((str(k), str(v)) for k, v in meanings.items())) if meanings else ()
     index = _cached_pinyin_index(
-        tuple(str(h) for h in hotwords),
+        tuple(map(str, hotwords)),
         freq_key,
         bool(allow_near_pinyin),
         meanings_key,
@@ -825,6 +864,8 @@ def _replace_outside_protected(
         use_batch = batch_mode and "@" not in updated
         batch_edits: list[tuple[int, int]] = []
         search_from = 0
+        src_first_word = src[0] in _ASCII_WORD_CHARS
+        src_last_word = src[-1] in _ASCII_WORD_CHARS
         while True:
             index = haystack.find(needle, search_from)
             if index < 0:
@@ -836,24 +877,24 @@ def _replace_outside_protected(
                 continue
             if protected_cache is None:
                 protected_cache = _protected_spans_with_starts(updated)
-            spans, starts = protected_cache
-            blocked = _overlaps_sorted(index, end, spans, starts)
-            if ascii_src and not _ascii_bounded(updated, index, end):
-                blocked = True
+                spans, starts = protected_cache
+            # Boundary and overlap tests are inlined: this loop runs per occurrence.
+            slot = bisect_right(starts, end - 1) - 1
+            blocked = slot >= 0 and spans[slot][1] > index
+            if ascii_src:
+                # _ascii_bounded, kept as two statements so both edges are always read.
+                if index and updated[index - 1] in _ASCII_WORD_CHARS:
+                    blocked = True
+                if end != len(updated) and updated[end] in _ASCII_WORD_CHARS:
+                    blocked = True
             # A mixed-script alias such as claw的c must not consume only the
             # first ASCII letter of claw的cli or claw的code.
-            if _ascii_word_char(src[0]) and index > 0 and _ascii_word_char(updated[index - 1]):
+            if src_first_word and index and updated[index - 1] in _ASCII_WORD_CHARS:
                 blocked = True
             # Model names may carry a version immediately after the alias
             # (claw的opus5.5); only another ASCII letter or underscore means
             # this was a truncated word (claw的c within claw的cli).
-            if (
-                not ascii_src
-                and _ascii_word_char(src[-1])
-                and end < len(updated)
-                and updated[end].isascii()
-                and (updated[end].isalpha() or updated[end] == "_")
-            ):
+            if not ascii_src and src_last_word and end < len(updated) and updated[end] in _ASCII_LETTER_OR_UNDERSCORE:
                 blocked = True
             if blocked:
                 search_from = index + 1
@@ -1064,6 +1105,6 @@ def correct_hotwords(
     if not hotwords:
         return corrected, changes
 
-    index = _compile_hotword_index(tuple(str(h) for h in hotwords))
+    index = _compile_hotword_index(tuple(map(str, hotwords)))
     corrected = _correct_ascii_indexed(corrected, index, max_ascii_edits=max_ascii_edits, changes=changes)
     return corrected, changes
