@@ -4,8 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
-import tkinter as tk
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+try:
+    import tkinter as tk
+except ImportError:  # pragma: no cover - headless environments without Tk
+    tk = None  # type: ignore[assignment]
+
+from .deskflow_active_screen import CoordinateMapper, MonitorGeometry
+
+_TclError: type[Exception] = tk.TclError if tk is not None else RuntimeError
 
 FINISHED = {"completed", "failed", "cancelled", "interrupted"}
 HIDE_AFTER_MS = 20000
@@ -49,6 +64,8 @@ def active_monitor_geometry() -> tuple[int, int, int, int, float] | None:
 
 class AgentResponseOverlay:
     def __init__(self, root: tk.Tk) -> None:
+        if tk is None:
+            raise RuntimeError("tkinter is unavailable in this environment")
         self.root = root
         self.task_id = ""
         self.current_status = ""
@@ -70,7 +87,7 @@ class AgentResponseOverlay:
             # Utility windows float under Hyprland, but still receive real
             # pointer events and can be moved/resized by the user.
             self.window.wm_attributes("-type", "utility")
-        except tk.TclError:
+        except _TclError:
             pass
         self.window.focusmodel("passive")
 
@@ -311,3 +328,641 @@ class AgentResponseOverlay:
     def close(self) -> None:
         self._cancel_hide()
         self.window.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Click-through visual annotation overlay (reuses registered "Recordian Overlay")
+# ---------------------------------------------------------------------------
+
+# Reusing this exact compositor window class and title keeps float / no_focus /
+# no_shadow / no_anim rules intact without modifying ~/.config/hypr/.
+OVERLAY_WINDOW_CLASS = "Recordian Overlay"
+OVERLAY_WINDOW_TITLE = "Recordian Overlay"
+ANNOTATION_KINDS = frozenset({"box", "arrow", "badge"})
+DEFAULT_ANNOTATION_TTL_MS = 8000
+TRANSPARENT_KEY_COLOR = "#010203"
+_X11_SHAPE_BOUNDING = 0
+_X11_SHAPE_INPUT = 2
+_X11_SHAPE_SET = 0
+_X11_UNSORTED = 0
+
+
+def format_overlay_geometry(monitor: MonitorGeometry) -> str:
+    """Format Tk geometry using logical dimensions and signed logical offsets.
+
+    Uses ``{x:+d}{y:+d}`` so negative multi-monitor offsets render as ``-1920``
+    instead of ``+-1920`` (which raises ``TclError``).
+    """
+    w = max(1, round(monitor.logical_width))
+    h = max(1, round(monitor.logical_height))
+    x = int(monitor.x)
+    y = int(monitor.y)
+    return f"{w}x{h}{x:+d}{y:+d}"
+
+
+def configure_x11_shape_functions(x11: Any, xext: Any) -> None:
+    """Declare strict 64-bit ctypes signatures for X11/XShape calls."""
+    import ctypes
+
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XFlush.restype = ctypes.c_int
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.restype = ctypes.c_int
+    xext.XShapeCombineRectangles.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    xext.XShapeCombineRectangles.restype = None
+
+
+def compute_annotation_bounding_rects(
+    commands: Sequence[dict[str, Any]],
+    *,
+    stroke_px: int = 4,
+) -> list[tuple[int, int, int, int]]:
+    """Compute compact ``(x, y, w, h)`` bounding rectangles for XShape clipping.
+
+    Clips the overlay window's visual bounding shape down to the drawn outlines
+    and badges so no opaque/dark full-screen backdrop is ever visible on X11 or
+    XWayland compositors lacking ``-transparentcolor``.
+    """
+    rects: list[tuple[int, int, int, int]] = []
+    t = max(2, int(stroke_px))
+    for cmd in commands:
+        kind = cmd.get("kind")
+        x = int(round(float(cmd.get("x", 0.0))))
+        y = int(round(float(cmd.get("y", 0.0))))
+        if kind == "box":
+            w = max(t, int(round(float(cmd.get("width", 0.0)))))
+            h = max(t, int(round(float(cmd.get("height", 0.0)))))
+            rects.append((x - t, y - t, w + 2 * t, t * 2))
+            rects.append((x - t, y + h - t, w + 2 * t, t * 2))
+            rects.append((x - t, y, t * 2, h))
+            rects.append((x + w - t, y, t * 2, h))
+            if cmd.get("label"):
+                label_w = max(48, len(str(cmd["label"])) * 14 + 12)
+                rects.append((max(0, x), max(0, y - 30), label_w, 28))
+        elif kind == "arrow":
+            x2 = int(round(float(cmd.get("x2", x))))
+            y2 = int(round(float(cmd.get("y2", y))))
+            min_x = max(0, min(x, x2) - 10)
+            min_y = max(0, min(y, y2) - 10)
+            max_x = max(x, x2) + 10
+            max_y = max(y, y2) + 10
+            rects.append((min_x, min_y, max(8, max_x - min_x), max(8, max_y - min_y)))
+            if cmd.get("label"):
+                label_w = max(48, len(str(cmd["label"])) * 14 + 12)
+                rects.append((max(0, x - label_w // 2), max(0, y - 30), label_w, 26))
+        elif kind == "badge":
+            r = 16
+            rects.append((max(0, x - r), max(0, y - r), r * 2, r * 2))
+    return rects
+
+
+@dataclass(frozen=True, slots=True)
+class AnnotationItem:
+    """One visual annotation primitive in normalized ``[0, 1]`` monitor space."""
+
+    kind: str  # "box" | "arrow" | "badge"
+    x: float
+    y: float
+    width: float = 0.0
+    height: float = 0.0
+    x2: float | None = None
+    y2: float | None = None
+    label: str = ""
+    step: int | None = None
+    color: str = "#9be564"
+
+    def __post_init__(self) -> None:
+        if self.kind not in ANNOTATION_KINDS:
+            raise ValueError(f"unsupported annotation kind: {self.kind!r}")
+
+
+class AnnotationOverlayState:
+    """Headless state machine for click-through, no-focus monitor annotations."""
+
+    window_class: str = OVERLAY_WINDOW_CLASS
+    window_title: str = OVERLAY_WINDOW_TITLE
+    no_focus: bool = True
+    click_through: bool = True
+
+    def __init__(self, *, default_ttl_ms: int = DEFAULT_ANNOTATION_TTL_MS) -> None:
+        self._lock = threading.RLock()
+        self.default_ttl_ms = max(100, int(default_ttl_ms))
+        self.items: tuple[AnnotationItem, ...] = ()
+        self.monitor_name: str = ""
+        self.visible: bool = False
+        self.suppressed_for_capture: bool = False
+        self._was_visible_before_capture: bool = False
+        self.fade_deadline_ms: float | None = None
+        self.last_clear_reason: str = ""
+        self.capture_hide_count: int = 0
+        self.capture_restore_count: int = 0
+        self._sync_callbacks: list[Callable[[], Any]] = []
+
+    def add_sync_callback(self, callback: Callable[[], Any]) -> None:
+        """Register a listener invoked whenever annotation visibility or items change."""
+        with self._lock:
+            if callback not in self._sync_callbacks:
+                self._sync_callbacks.append(callback)
+
+    def remove_sync_callback(self, callback: Callable[[], Any]) -> None:
+        with self._lock:
+            if callback in self._sync_callbacks:
+                self._sync_callbacks.remove(callback)
+
+    def _notify_sync(self) -> None:
+        with self._lock:
+            callbacks = list(self._sync_callbacks)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _now_ms(now_ms: float | None) -> float:
+        return time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+
+    def set_annotations(
+        self,
+        items: Sequence[AnnotationItem],
+        *,
+        monitor_name: str = "",
+        ttl_ms: int | None = None,
+        now_ms: float | None = None,
+    ) -> None:
+        with self._lock:
+            self.items = tuple(items)
+            self.monitor_name = str(monitor_name or "")
+            effective_ttl = self.default_ttl_ms if ttl_ms is None else max(0, int(ttl_ms))
+            self.visible = bool(self.items) and not self.suppressed_for_capture
+            self._was_visible_before_capture = bool(self.items)
+            self.last_clear_reason = ""
+            if self.items and effective_ttl > 0:
+                self.fade_deadline_ms = self._now_ms(now_ms) + effective_ttl
+            else:
+                self.fade_deadline_ms = None
+        self._notify_sync()
+
+    def suspend_for_capture(self) -> bool:
+        """Hide annotations before ``grim`` capture to prevent visual echo."""
+        with self._lock:
+            self.capture_hide_count += 1
+            if self.suppressed_for_capture:
+                return False
+            self._was_visible_before_capture = self.visible
+            self.suppressed_for_capture = True
+            self.visible = False
+        self._notify_sync()
+        return True
+
+    def restore_after_capture(self, *, now_ms: float | None = None) -> bool:
+        """Restore annotations after capture unless cleared or expired."""
+        expired = False
+        with self._lock:
+            self.capture_restore_count += 1
+            if not self.suppressed_for_capture:
+                return self.visible
+            self.suppressed_for_capture = False
+            if not self.items:
+                self.visible = False
+                restored = False
+            elif self.fade_deadline_ms is not None and self._now_ms(now_ms) >= self.fade_deadline_ms:
+                expired = True
+                restored = False
+            else:
+                self.visible = self._was_visible_before_capture
+                restored = self.visible
+        if expired:
+            self.clear(reason="expired")
+            return False
+        self._notify_sync()
+        return restored
+
+    @contextmanager
+    def capture_guard(self, *, on_sync: Any | None = None, now_ms: float | None = None) -> Iterator[None]:
+        """Context manager ensuring overlay is hidden during screen capture."""
+        self.suspend_for_capture()
+        if on_sync is not None:
+            on_sync()
+        try:
+            yield
+        finally:
+            self.restore_after_capture(now_ms=now_ms)
+            if on_sync is not None:
+                on_sync()
+
+    def tick(self, *, now_ms: float | None = None) -> bool:
+        """Auto-fade expired annotations. Returns True if cleared."""
+        with self._lock:
+            should_clear = self.fade_deadline_ms is not None and self._now_ms(now_ms) >= self.fade_deadline_ms
+        if should_clear:
+            self.clear(reason="expired")
+            return True
+        return False
+
+    def clear(self, *, reason: str = "manual") -> None:
+        with self._lock:
+            self.items = ()
+            self.visible = False
+            self._was_visible_before_capture = False
+            self.fade_deadline_ms = None
+            self.last_clear_reason = reason
+        self._notify_sync()
+
+    def emergency_clear(self) -> None:
+        """Immediately wipe all annotations on physical kill-switch trigger."""
+        with self._lock:
+            self.suppressed_for_capture = False
+        self.clear(reason="emergency_stop")
+
+    def export_snapshot(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot for cross-process UI rendering."""
+        with self._lock:
+            return {
+                "visible": bool(self.visible and not self.suppressed_for_capture),
+                "suppressed_for_capture": bool(self.suppressed_for_capture),
+                "monitor_name": self.monitor_name,
+                "reason": self.last_clear_reason,
+                "items": [
+                    {
+                        "kind": item.kind,
+                        "x": item.x,
+                        "y": item.y,
+                        "width": item.width,
+                        "height": item.height,
+                        "x2": item.x2,
+                        "y2": item.y2,
+                        "label": item.label,
+                        "step": item.step,
+                        "color": item.color,
+                    }
+                    for item in self.items
+                ],
+            }
+
+    def to_render_commands(self, mapper: CoordinateMapper) -> list[dict[str, Any]]:
+        """Project active normalized annotations into monitor-local logical coords."""
+        with self._lock:
+            if not self.visible or self.suppressed_for_capture:
+                return []
+            items_snapshot = self.items
+        commands: list[dict[str, Any]] = []
+        for item in items_snapshot:
+            lx, ly = mapper.norm_to_local_logical(item.x, item.y)
+            cmd: dict[str, Any] = {
+                "kind": item.kind,
+                "x": lx,
+                "y": ly,
+                "label": item.label,
+                "step": item.step,
+                "color": item.color,
+            }
+            if item.kind == "box":
+                cmd["width"] = max(0.0, item.width) * mapper.monitor.logical_width
+                cmd["height"] = max(0.0, item.height) * mapper.monitor.logical_height
+            elif item.kind == "arrow":
+                tx = item.x if item.x2 is None else item.x2
+                ty = item.y if item.y2 is None else item.y2
+                lx2, ly2 = mapper.norm_to_local_logical(tx, ty)
+                cmd["x2"] = lx2
+                cmd["y2"] = ly2
+            commands.append(cmd)
+        return commands
+
+
+class ClickThroughAnnotationOverlay:
+    """Thin Tkinter wrapper rendering ``AnnotationOverlayState`` as ``Recordian Overlay``.
+
+    Note: On Hyprland, compositor-level ``no_focus`` / ``no_initial_focus`` /
+    ``float`` / ``no_shadow`` rules are registered for ``class="^Recordian Overlay$"``
+    and ``title="^Recordian Overlay$"``. We keep the window managed (no
+    ``overrideredirect(True)``) so compositor rules keep applying, and clip empty
+    canvas pixels via XShape ``ShapeBounding`` (or ``-transparentcolor``) so no
+    dark full-screen curtain ever covers the desktop or conflicts with
+    ``WaveformRenderer``.
+    """
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        state: AnnotationOverlayState | None = None,
+        on_visibility_change: Callable[[bool], Any] | None = None,
+    ) -> None:
+        if tk is None:
+            raise RuntimeError("tkinter is unavailable in this environment")
+        self.root = root
+        self.state = state or AnnotationOverlayState()
+        self._on_visibility_change = on_visibility_change
+        self._last_mapper: CoordinateMapper | None = None
+        self._syncing = False
+        self._closed = False
+        self._ui_thread_id = threading.get_ident()
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._has_colorkey_transparency = False
+        self._transparency_fallback_hidden = False
+        self.window = tk.Toplevel(root, class_=OVERLAY_WINDOW_CLASS)
+        self.window.withdraw()
+        self.window.title(OVERLAY_WINDOW_TITLE)
+        self.window.configure(background=TRANSPARENT_KEY_COLOR)
+        try:
+            # Keep window managed (no overrideredirect) so Hyprland rules apply.
+            self.window.wm_attributes("-type", "utility")
+        except _TclError:
+            pass
+        self.window.focusmodel("passive")
+        self.canvas = tk.Canvas(
+            self.window,
+            highlightthickness=0,
+            borderwidth=0,
+            takefocus=0,
+            bg=TRANSPARENT_KEY_COLOR,
+        )
+        self.canvas.pack(fill="both", expand=True)
+        try:
+            self.window.attributes("-topmost", True)
+        except _TclError:
+            pass
+        try:
+            self.window.attributes("-transparentcolor", TRANSPARENT_KEY_COLOR)
+            self._has_colorkey_transparency = True
+        except _TclError:
+            self._has_colorkey_transparency = False
+        self._x11_shape_supported = self._apply_x11_shape_masks()
+        self.state.add_sync_callback(self._on_state_sync)
+
+    @property
+    def transparency_available(self) -> bool:
+        return bool(self._has_colorkey_transparency or getattr(self, "_x11_shape_supported", False))
+
+    def _is_ui_thread(self) -> bool:
+        ui_tid = getattr(self, "_ui_thread_id", None)
+        return ui_tid is None or threading.get_ident() == ui_tid
+
+    def _dispatch_ui(self, fn: Callable[[], None]) -> None:
+        if getattr(self, "_closed", False):
+            return
+        if self._is_ui_thread():
+            fn()
+            return
+        ui_queue = getattr(self, "_ui_queue", None)
+        if ui_queue is None:
+            ui_queue = queue.SimpleQueue()
+            self._ui_queue = ui_queue
+        ui_queue.put(fn)
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.after(0, self.process_pending_updates)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def process_pending_updates(self) -> int:
+        """Drain queued UI updates on the Tk main thread."""
+        if getattr(self, "_closed", False):
+            return 0
+        ui_queue = getattr(self, "_ui_queue", None)
+        if ui_queue is None:
+            return 0
+        processed = 0
+        while True:
+            try:
+                fn = ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        return processed
+
+    def _on_state_sync(self) -> None:
+        if not getattr(self, "_syncing", False):
+            self._dispatch_ui(lambda: self.sync(self._last_mapper))
+
+    def _apply_x11_shape_masks(
+        self,
+        bounding_rects: Sequence[tuple[int, int, int, int]] | None = None,
+    ) -> bool:
+        """Apply click-through ``ShapeInput`` and optional compact ``ShapeBounding``."""
+        try:
+            import ctypes
+            import ctypes.util
+
+            xext_name = ctypes.util.find_library("Xext")
+            x11_name = ctypes.util.find_library("X11")
+            if not xext_name or not x11_name:
+                return False
+            wid = self.window.winfo_id()
+            if not wid:
+                return False
+            x11 = ctypes.CDLL(x11_name)
+            xext = ctypes.CDLL(xext_name)
+            configure_x11_shape_functions(x11, xext)
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                return False
+            try:
+                # Empty ShapeInput => pointer events always pass through.
+                xext.XShapeCombineRectangles(
+                    dpy,
+                    ctypes.c_ulong(wid),
+                    _X11_SHAPE_INPUT,
+                    0,
+                    0,
+                    None,
+                    0,
+                    _X11_SHAPE_SET,
+                    _X11_UNSORTED,
+                )
+                if not self._has_colorkey_transparency and bounding_rects is not None:
+                    class _XRectangle(ctypes.Structure):
+                        _fields_ = [
+                            ("x", ctypes.c_short),
+                            ("y", ctypes.c_short),
+                            ("width", ctypes.c_ushort),
+                            ("height", ctypes.c_ushort),
+                        ]
+
+                    if bounding_rects:
+                        arr = (_XRectangle * len(bounding_rects))(
+                            *[
+                                _XRectangle(
+                                    max(-32768, min(32767, int(rx))),
+                                    max(-32768, min(32767, int(ry))),
+                                    max(1, min(65535, int(rw))),
+                                    max(1, min(65535, int(rh))),
+                                )
+                                for rx, ry, rw, rh in bounding_rects
+                            ]
+                        )
+                        xext.XShapeCombineRectangles(
+                            dpy,
+                            ctypes.c_ulong(wid),
+                            _X11_SHAPE_BOUNDING,
+                            0,
+                            0,
+                            ctypes.byref(arr),
+                            len(bounding_rects),
+                            _X11_SHAPE_SET,
+                            _X11_UNSORTED,
+                        )
+                    else:
+                        xext.XShapeCombineRectangles(
+                            dpy,
+                            ctypes.c_ulong(wid),
+                            _X11_SHAPE_BOUNDING,
+                            0,
+                            0,
+                            None,
+                            0,
+                            _X11_SHAPE_SET,
+                            _X11_UNSORTED,
+                        )
+                x11.XFlush(dpy)
+                return True
+            finally:
+                x11.XCloseDisplay(dpy)
+        except Exception:
+            return False
+
+    def capture_guard(
+        self,
+        *,
+        mapper: CoordinateMapper | None = None,
+        now_ms: float | None = None,
+    ) -> Any:
+        """Context manager hiding the real Tk window before capture and restoring after."""
+        effective_mapper = mapper if mapper is not None else self._last_mapper
+        return self.state.capture_guard(
+            on_sync=lambda: self.sync(effective_mapper),
+            now_ms=now_ms,
+        )
+
+    def show(
+        self,
+        items: Sequence[AnnotationItem],
+        mapper: CoordinateMapper,
+        *,
+        ttl_ms: int | None = None,
+    ) -> None:
+        self._last_mapper = mapper
+        self.state.set_annotations(items, monitor_name=mapper.monitor.name, ttl_ms=ttl_ms)
+        self.sync(mapper)
+
+    def sync(self, mapper: CoordinateMapper | None = None) -> None:
+        if not self._is_ui_thread():
+            target_mapper = mapper
+
+            def _run_sync() -> None:
+                self.sync(target_mapper)
+
+            self._dispatch_ui(_run_sync)
+            return
+        if self._syncing or getattr(self, "_closed", False):
+            return
+        self._syncing = True
+        try:
+            if mapper is not None:
+                self._last_mapper = mapper
+            else:
+                mapper = self._last_mapper
+            if not self.state.visible or self.state.suppressed_for_capture:
+                self.window.withdraw()
+                if self._on_visibility_change is not None:
+                    self._on_visibility_change(False)
+                return
+            self.canvas.delete("all")
+            commands: list[dict[str, Any]] = []
+            if mapper is not None:
+                mon = mapper.monitor
+                self.window.geometry(format_overlay_geometry(mon))
+                commands = self.state.to_render_commands(mapper)
+                for cmd in commands:
+                    color = cmd["color"]
+                    x, y = cmd["x"], cmd["y"]
+                    if cmd["kind"] == "box":
+                        w, h = cmd["width"], cmd["height"]
+                        self.canvas.create_rectangle(x, y, x + w, y + h, outline=color, width=3)
+                        if cmd["label"]:
+                            self.canvas.create_text(
+                                x + 4,
+                                max(12, y - 10),
+                                text=cmd["label"],
+                                fill=color,
+                                anchor="sw",
+                                font=("Noto Sans CJK SC", 12, "bold"),
+                            )
+                    elif cmd["kind"] == "arrow":
+                        x2, y2 = cmd["x2"], cmd["y2"]
+                        self.canvas.create_line(x, y, x2, y2, fill=color, width=3, arrow="last")
+                        if cmd["label"]:
+                            self.canvas.create_text(x, max(12, y - 8), text=cmd["label"], fill=color, anchor="s")
+                    elif cmd["kind"] == "badge":
+                        r = 14
+                        self.canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="#101510", width=2)
+                        text = str(cmd["step"] if cmd["step"] is not None else cmd["label"])
+                        self.canvas.create_text(
+                            x, y, text=text, fill="#101510", font=("Sans", 11, "bold")
+                        )
+            bounding_rects = compute_annotation_bounding_rects(commands) if commands else []
+            if not self._has_colorkey_transparency:
+                # Without -transparentcolor, refuse to deiconify unless XShape clipping
+                # succeeds so we never pop up an opaque fullscreen black curtain.
+                shape_ok = self._apply_x11_shape_masks(bounding_rects=bounding_rects)
+                self._x11_shape_supported = shape_ok
+                if not shape_ok:
+                    self.canvas.delete("all")
+                    self.window.withdraw()
+                    self._transparency_fallback_hidden = True
+                    if self._on_visibility_change is not None:
+                        self._on_visibility_change(False)
+                    return
+            self._transparency_fallback_hidden = False
+            self.window.deiconify()
+            self._apply_x11_shape_masks(bounding_rects=bounding_rects)
+            if self._on_visibility_change is not None:
+                self._on_visibility_change(True)
+        finally:
+            self._syncing = False
+
+    def clear(self, *, reason: str = "manual") -> None:
+        self.state.clear(reason=reason)
+        self._dispatch_ui(self._withdraw_ui)
+
+    def emergency_clear(self) -> None:
+        self.state.emergency_clear()
+        self._dispatch_ui(self._withdraw_ui)
+
+    def _withdraw_ui(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self.window.withdraw()
+        if self._on_visibility_change is not None:
+            self._on_visibility_change(False)
+
+    def close(self) -> None:
+        self._closed = True
+        self.state.remove_sync_callback(self._on_state_sync)
+        if self._is_ui_thread():
+            self.window.destroy()
+        else:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after(0, self.window.destroy)
+                except Exception:  # noqa: BLE001
+                    pass

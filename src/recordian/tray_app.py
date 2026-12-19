@@ -11,7 +11,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from recordian.agent_response_overlay import AgentResponseOverlay
+from recordian.agent_response_overlay import (
+    AgentResponseOverlay,
+    ClickThroughAnnotationOverlay,
+    active_monitor_geometry,
+)
 from recordian.audio_feedback import play_sound
 from recordian.backend_manager import BackendManager
 from recordian.config import ConfigManager
@@ -182,6 +186,7 @@ class TrayApp:
 
         self.overlay = WaveformRenderer(self.root)
         self.agent_overlay: AgentResponseOverlay | None = None
+        self.annotation_overlay: ClickThroughAnnotationOverlay | None = None
         self.indicator = None
 
         self.backend = BackendManager(
@@ -267,6 +272,9 @@ class TrayApp:
         et = str(event.get("event", ""))
         if et == "agent_task":
             self._show_agent_task(event)
+            return
+        if et == "vision_annotations":
+            self._show_vision_annotations(event)
             return
         if et == "ready":
             self.state.backend_running = True
@@ -523,6 +531,66 @@ class TrayApp:
 
                 title, body, urgency = feedback_message(task, name)
                 notify_desktop(title, body, urgency=urgency)
+
+    def _show_vision_annotations(self, event: dict[str, object]) -> None:
+        """Render or clear click-through visual annotations strictly on the Tk main thread."""
+        visible = bool(event.get("visible", False))
+        raw_items = event.get("items")
+        if not visible or not isinstance(raw_items, list) or not raw_items:
+            if self.annotation_overlay is not None:
+                self.annotation_overlay.clear(reason=str(event.get("reason") or "backend_sync"))
+            return
+        try:
+            from recordian.deskflow_active_screen import CoordinateMapper, MonitorGeometry
+            from recordian.vision_planner import parse_annotations
+
+            items = parse_annotations(raw_items)
+            if not items:
+                if self.annotation_overlay is not None:
+                    self.annotation_overlay.clear(reason="empty_annotations")
+                return
+            if self.annotation_overlay is None:
+                self.annotation_overlay = ClickThroughAnnotationOverlay(self.root)
+            monitor_name = str(event.get("monitor_name") or "").strip()
+            monitor: MonitorGeometry | None = None
+            try:
+                from recordian.deskflow_active_screen import parse_monitors, resolve_active_monitor
+                from recordian.wayland_desktop import desktop_query
+
+                monitors = parse_monitors(desktop_query("monitors"))
+                if monitors:
+                    monitor = resolve_active_monitor(
+                        monitors,
+                        locked_output=monitor_name or None,
+                    )
+            except Exception:  # noqa: BLE001
+                monitor = None
+            if monitor is None:
+                geom = active_monitor_geometry()
+                if geom is not None:
+                    mx, my, mw, mh, scale = geom
+                    monitor = MonitorGeometry(
+                        id=0,
+                        name=monitor_name or "default",
+                        x=mx,
+                        y=my,
+                        width=max(1, round(mw * scale)),
+                        height=max(1, round(mh * scale)),
+                        scale=scale,
+                    )
+                else:
+                    monitor = MonitorGeometry(
+                        id=0,
+                        name=monitor_name or "default",
+                        x=0,
+                        y=0,
+                        width=max(1, int(self.root.winfo_screenwidth())),
+                        height=max(1, int(self.root.winfo_screenheight())),
+                        scale=1.0,
+                    )
+            self.annotation_overlay.show(items, CoordinateMapper(monitor))
+        except Exception as exc:  # noqa: BLE001
+            self._log_runtime(f"annotation_overlay_unavailable: {exc}")
 
     @staticmethod
     def _extract_recent_run_observation(result: object) -> tuple[RecentRunObservation, dict[str, object]]:
@@ -1035,6 +1103,8 @@ class TrayApp:
         self.overlay.shutdown()
         if self.agent_overlay is not None:
             self.agent_overlay.close()
+        if self.annotation_overlay is not None:
+            self.annotation_overlay.close()
 
         if hasattr(self, "_glib"):
 
