@@ -24,6 +24,14 @@ logger = logging.getLogger(__name__)
 
 _MAX_STDOUT = 1_000_000
 _SYSTEMONE_PATH = "/v1/systemone"
+_PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
 
 
 def request_jev_choices(
@@ -36,6 +44,7 @@ def request_jev_choices(
     min_margin: float = 0.20,
     argv: Sequence[str] | None = None,
     on_process: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    strip_proxy: bool = False,
 ) -> dict[str, str | None]:
     """Ask one batch via ``jev ask``. Failure returns an empty dict.
 
@@ -72,6 +81,9 @@ def request_jev_choices(
         separators=(",", ":"),
     ).encode("utf-8")
     env = os.environ.copy()
+    if strip_proxy:
+        for proxy_var in _PROXY_ENV_VARS:
+            env.pop(proxy_var, None)
     # SEMIF=0 会关掉 jevkit 的本地 Plumb 路径，live 模式随即报 local_unconfigured。
     env.pop("SEMIF", None)
     base_url = plumb_base_url(endpoint)

@@ -30,6 +30,31 @@ from .protocol_constants import AGENT_REJECT_OUTCOMES, TERMINAL_TASK_STATUSES
 
 MAX_TEXT = 60000
 TERMINAL = set(TERMINAL_TASK_STATUSES)
+_VISION_COMMAND_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("/vision-act", "act"),
+    ("/vision-mentor", "mentor"),
+    ("/vision", "mentor"),
+    ("视觉执行:", "act"),
+    ("视觉执行：", "act"),
+    ("视觉指导:", "mentor"),
+    ("视觉指导：", "mentor"),
+)
+
+
+def parse_vision_command(text: str) -> tuple[str, str] | None:
+    """Parse an explicit vision command prefix into ``(mode, prompt)`` or ``None``."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return None
+    lower = stripped.lower()
+    for prefix, mode in _VISION_COMMAND_PREFIXES:
+        if lower.startswith(prefix):
+            rest = stripped[len(prefix) :]
+            if prefix.startswith("/") and rest and not rest[0].isspace() and rest[0] not in {":", "："}:
+                continue
+            prompt = rest.lstrip(" \t:：").strip()
+            return mode, prompt or "请查看当前屏幕并给出下一步建议。"
+    return None
 
 
 def private_json(path: Path, value: Any) -> None:
@@ -453,9 +478,21 @@ class Capture:
 
 
 class AgentHub:
-    def __init__(self, config_path: Path, state_path: Path, *, adapters=None, settings_path=None, on_task_event=None):
+    def __init__(
+        self,
+        config_path: Path,
+        state_path: Path,
+        *,
+        adapters=None,
+        settings_path=None,
+        on_task_event=None,
+        vision_planner=None,
+        tts_player=None,
+    ):
         self.config_path, self.state_path = config_path, state_path
         self.settings_path = Path(settings_path) if settings_path else config_path.with_name("hotkey.json")
+        self.vision_planner = vision_planner
+        self.tts_player = tts_player
         self.enabled = True
         self.wake_to_agent = True
         raw = json.loads(config_path.read_text())
@@ -476,6 +513,7 @@ class AgentHub:
         self.closed = False
         self.cancels: dict[str, threading.Event] = {}
         self.threads: dict[str, threading.Thread] = {}
+        self._active_vision_runs = 0
         self.adapters = adapters or ADAPTERS
         self.on_task_event = on_task_event
         self.sessions = {}
@@ -701,6 +739,24 @@ class AgentHub:
             if not self.preview.strip():
                 self.notice = "没有识别到指令"
                 return
+            vision_cmd = parse_vision_command(self.preview)
+            if vision_cmd is not None:
+                mode, prompt = vision_cmd
+
+                def _run_vision_async() -> None:
+                    try:
+                        self.run_vision(prompt, mode=mode)
+                    except Exception as exc:  # noqa: BLE001
+                        with self.lock:
+                            self.notice = f"视觉任务执行失败: {exc}"[:2000]
+
+                threading.Thread(
+                    target=_run_vision_async,
+                    daemon=True,
+                    name=f"recordian-vision-{mode}",
+                ).start()
+                self.notice = "已触发视觉任务"
+                return
             try:
                 self.submit(self.preview, capture.agent_id)
             except ValueError as exc:
@@ -824,11 +880,71 @@ class AgentHub:
             # Notification failures must not change task delivery or execution.
             pass
 
+    def interrupt_speech(self, *, reason: str = "barge_in") -> float:
+        """Stop any active TTS playback linked to this hub."""
+        from .agent_feedback import stop_agent_speech
+
+        return stop_agent_speech(self.tts_player, reason=reason)
+
+    def reset_emergency_stop(self) -> None:
+        """Reset any latched emergency-stop guard on the attached vision planner."""
+        if self.vision_planner is not None:
+            reset_fn = getattr(self.vision_planner, "reset_emergency_stop", None)
+            if callable(reset_fn):
+                reset_fn()
+            else:
+                self.vision_planner.kill_switch.reset()
+
+    def emergency_stop(self, *, reason: str = "emergency_stop") -> None:
+        """Explicitly trip the vision kill-switch and halt active TTS playback."""
+        if self.vision_planner is not None:
+            self.vision_planner.kill_switch.trigger(reason)
+        self.interrupt_speech(reason=reason)
+
+    def run_vision(
+        self,
+        prompt: str,
+        *,
+        mode: str = "mentor",
+        classification: str = "confidential",
+        locked_output: str | None = None,
+        capture_kwargs=None,
+    ):
+        """Run one voice-vision mentor or gated execution pass."""
+        from .vision_planner import build_vision_runtime, run_once_with_overlay_guard
+
+        planner = self.vision_planner
+        if planner is None:
+            _, _, player, planner = build_vision_runtime(tts_player=self.tts_player)
+            self.vision_planner = planner
+            if self.tts_player is None:
+                self.tts_player = player
+        with self.lock:
+            self._active_vision_runs += 1
+        try:
+            return run_once_with_overlay_guard(
+                planner,
+                prompt=prompt,
+                classification=classification,
+                locked_output=locked_output,
+                mode=mode,
+                capture_kwargs=capture_kwargs,
+            )
+        finally:
+            with self.lock:
+                self._active_vision_runs = max(0, self._active_vision_runs - 1)
+
     def cancel(self, agent_id):
         with self.lock:
             event = self.cancels.get(agent_id)
             if event:
                 event.set()
+            vision_active = self._active_vision_runs > 0 or bool(
+                self.vision_planner is not None and getattr(self.vision_planner, "is_running", False)
+            )
+        if self.vision_planner is not None and vision_active:
+            self.vision_planner.kill_switch.trigger("agent_cancel")
+        self.interrupt_speech(reason="agent_cancel")
 
     def close(self):
         with self.lock:
@@ -836,6 +952,7 @@ class AgentHub:
             for event in self.cancels.values():
                 event.set()
             threads = list(self.threads.values())
+        self.interrupt_speech(reason="agent_close")
         deadline = time.monotonic() + 5
         for thread in threads:
             thread.join(timeout=max(0, deadline - time.monotonic()))

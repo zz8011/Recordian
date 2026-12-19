@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from shutil import which
+
+from .lexicon.schema import CLASSIFICATION_RANK, classification_rank
+
+_PRIVATE_TTS_LOCK_RANK = CLASSIFICATION_RANK["confidential"]
+
+
+def should_require_local_tts(
+    classification: str | None = "confidential",
+    *,
+    allow_cloud_tts: bool | None = None,
+) -> bool:
+    """Return True when TTS playback must stay on a local/LAN endpoint.
+
+    Privacy-locked classifications (``confidential``, ``owner_only``, or
+    missing/unknown) always require a local endpoint. Non-sensitive sessions
+    also default to local unless cloud TTS is explicitly enabled via
+    ``allow_cloud_tts=True`` or ``RECORDIAN_TTS_ALLOW_CLOUD=1``.
+    """
+    if classification_rank(classification) >= _PRIVATE_TTS_LOCK_RANK:
+        return True
+    if allow_cloud_tts is None:
+        raw = os.environ.get("RECORDIAN_TTS_ALLOW_CLOUD", "").strip().lower()
+        allow_cloud_tts = raw in {"1", "true", "yes", "on"}
+    return not allow_cloud_tts
 
 
 def _preview(value: str, limit: int = 180) -> str:
@@ -55,3 +80,40 @@ def notify_agent_task(task: dict, agent_name: str, open_panel) -> None:
             pass
 
     threading.Thread(target=wait_for_action, daemon=True, name="recordian-agent-feedback").start()
+
+
+def speak_agent_text(
+    text: str,
+    player,
+    *,
+    interrupt_existing: bool = True,
+    require_local: bool | None = None,
+    classification: str | None = "confidential",
+    allow_cloud_tts: bool | None = None,
+) -> int | None:
+    """Best-effort TTS playback hook for Agent/vision-mentor feedback."""
+    if player is None:
+        return None
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    must_be_local = (
+        should_require_local_tts(classification, allow_cloud_tts=allow_cloud_tts)
+        if require_local is None
+        else bool(require_local)
+    )
+    try:
+        if must_be_local:
+            result = player.speak(cleaned, interrupt_existing=interrupt_existing, require_local=True)
+        else:
+            result = player.speak(cleaned, interrupt_existing=interrupt_existing)
+    except (RuntimeError, ValueError):
+        return None
+    return int(result) if result is not None else None
+
+
+def stop_agent_speech(player, *, reason: str = "barge_in") -> float:
+    """Trigger millisecond barge-in stop on an attached ``HttpTTSPlayer``."""
+    if player is None:
+        return 0.0
+    return float(player.interrupt(reason=reason))

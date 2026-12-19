@@ -81,6 +81,100 @@ __all__ = [
 
 
 # ===================================================================
+# Vision / TTS runtime helpers (fault-tolerant startup & control wiring)
+# ===================================================================
+
+_DEFAULT_VISION_PROMPT = "请查看当前屏幕并给出下一步建议。"
+
+
+def _init_vision_runtime(*, on_log=None):
+    """Best-effort vision + TTS runtime init; never crashes the dictation daemon."""
+    try:
+        from .vision_planner import build_vision_runtime
+
+        return build_vision_runtime()
+    except Exception as exc:  # noqa: BLE001
+        if on_log is not None:
+            on_log(f"vision_runtime_unavailable: {exc}")
+        return None, None, None, None
+
+
+def _speak_agent_task_reply(task: dict, tts_player) -> int | None:
+    """Speak completed Agent task reply with mechanical local-endpoint enforcement."""
+    if task.get("event_type") != "finished" or task.get("status") != "completed":
+        return None
+    from .agent_feedback import should_require_local_tts, speak_agent_text
+
+    classification = task.get("classification")
+    require_local = should_require_local_tts(
+        str(classification) if classification is not None else "confidential"
+    )
+    return speak_agent_text(
+        str(task.get("reply") or ""),
+        tts_player,
+        require_local=require_local,
+    )
+
+
+def _build_vision_control_handlers(
+    *,
+    get_agent_hub,
+    vision_planner,
+    emit,
+    async_run: bool = True,
+):
+    """Build ``(on_vision_mentor, on_vision_act)`` callbacks for ``ControlServer``."""
+    import threading
+
+    def _run_mode(mode: str, prompt: str) -> bool:
+        hub = get_agent_hub()
+        if hub is None and vision_planner is None:
+            emit({"event": "error", "error": f"vision_{mode}_unavailable"})
+            return False
+        effective_prompt = str(prompt or "").strip() or _DEFAULT_VISION_PROMPT
+
+        def _worker() -> None:
+            try:
+                if hub is not None:
+                    result = hub.run_vision(effective_prompt, mode=mode)
+                else:
+                    from .vision_planner import run_once_with_overlay_guard
+
+                    result = run_once_with_overlay_guard(
+                        vision_planner,
+                        prompt=effective_prompt,
+                        mode=mode,
+                    )
+                last = result[-1] if isinstance(result, list) and result else result
+                emit(
+                    {
+                        "event": "vision_result",
+                        "mode": mode,
+                        "speech": getattr(last, "speech", ""),
+                        "aborted": bool(getattr(last, "aborted", False)),
+                        "abort_reason": str(getattr(last, "abort_reason", "")),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                emit({"event": "error", "error": f"vision_{mode}_failed: {exc}"})
+
+        if async_run:
+            threading.Thread(
+                target=_worker,
+                daemon=True,
+                name=f"recordian-vision-{mode}",
+            ).start()
+        else:
+            _worker()
+        return True
+
+    return (
+        lambda prompt="": _run_mode("mentor", prompt),
+        lambda prompt="": _run_mode("act", prompt),
+    )
+
+
+# ===================================================================
 # main() — CLI entry point
 # ===================================================================
 
@@ -237,6 +331,28 @@ def _main_impl() -> None:
     agent_hub = None
     agent_panel = None
 
+    from .agent_feedback import stop_agent_speech
+
+    emergency_stop_guard, annotation_overlay_state, tts_player, vision_planner = _init_vision_runtime(
+        on_log=lambda msg: _print_json({"event": "log", "message": msg})
+    )
+    args._emergency_stop_guard = emergency_stop_guard
+    args._annotation_overlay_state = annotation_overlay_state
+    args._tts_player = tts_player
+    args._vision_planner = vision_planner
+
+    if annotation_overlay_state is not None:
+        annotation_overlay_state.add_sync_callback(
+            lambda: _print_json({"event": "vision_annotations", **annotation_overlay_state.export_snapshot()})
+        )
+
+    def _on_emergency_stop() -> None:
+        if emergency_stop_guard is not None:
+            emergency_stop_guard.trigger("control_socket")
+        if annotation_overlay_state is not None:
+            annotation_overlay_state.emergency_clear()
+        stop_agent_speech(tts_player, reason="emergency_stop")
+
     def _emit(payload: dict[str, object], *, update_status: bool = True) -> None:
         if agent_hub is not None:
             agent_hub.observe(payload)
@@ -277,6 +393,7 @@ def _main_impl() -> None:
                     key: task.get(key, "") for key in ("id", "status", "reply", "error", "activity", "event_type")
                 }
                 _print_json({"event": "agent_task", "task": visible, "agent_name": name})
+                _speak_agent_task_reply(task, tts_player)
                 if notifier.backend_name != "none" and task["event_type"] in {"started", "finished"}:
                     notify_agent_task(task, name, open_panel)
 
@@ -285,6 +402,8 @@ def _main_impl() -> None:
                 agents_path.parent / "agent-tasks.json",
                 settings_path=args.config_path,
                 on_task_event=_agent_task_feedback,
+                vision_planner=vision_planner,
+                tts_player=tts_player,
             )
             agent_panel = AgentPanel(agent_hub)
             args._agent_hub = agent_hub
@@ -326,7 +445,9 @@ def _main_impl() -> None:
 
         def _on_state(payload: dict[str, object]) -> None:
             event = str(payload.get("event", ""))
-            if event == "recording_duration_limit":
+            if event == "recording_started":
+                stop_agent_speech(tts_player, reason="recording_started")
+            elif event == "recording_duration_limit":
                 _clear_local_recording()
                 session["awaiting_handoff"] = True
             elif event == "processing_started":
@@ -375,6 +496,7 @@ def _main_impl() -> None:
             # dictation when Agent is disabled or unavailable.
             if agent_pressed["active"]:
                 return True
+            stop_agent_speech(tts_player, reason="agent_hotkey")
             agent_pressed["active"] = True
             agent_pressed["started"] = False
             if agent_hub is None or session["awaiting_handoff"]:
@@ -417,6 +539,7 @@ def _main_impl() -> None:
 
             def _on_wake(keyword: str) -> None:
                 try:
+                    stop_agent_speech(tts_player, reason="voice_wake")
                     if agent_hub is not None and not agent_hub.allows_voice_wake():
                         return
                     start_recording("voice_wake")
@@ -607,6 +730,12 @@ def _main_impl() -> None:
     if external_hotkeys:
         from recordian.desktop_control import ControlServer
 
+        _on_vision_mentor, _on_vision_act = _build_vision_control_handlers(
+            get_agent_hub=lambda: agent_hub,
+            vision_planner=vision_planner,
+            emit=lambda payload: _emit(payload, update_status=False),
+        )
+
         with ControlServer(
             _on_press,
             _on_release,
@@ -616,6 +745,9 @@ def _main_impl() -> None:
             get_status=lambda: desktop_status["value"],
             on_agent_press=_agent_press if args.trigger_mode in {"ptt", "toggle"} else None,
             on_agent_release=_agent_release if args.trigger_mode in {"ptt", "toggle"} else None,
+            on_emergency_stop=_on_emergency_stop,
+            on_vision_mentor=_on_vision_mentor,
+            on_vision_act=_on_vision_act,
         ) as control:
             while not stop_event.is_set():
                 control.poll()
@@ -627,6 +759,10 @@ def _main_impl() -> None:
 
     if voice_wake_service is not None:
         voice_wake_service.stop()
+    if annotation_overlay_state is not None:
+        annotation_overlay_state.emergency_clear()
+    if tts_player is not None:
+        tts_player.close()
     if agent_panel is not None:
         agent_panel.close()
     if agent_hub is not None:
