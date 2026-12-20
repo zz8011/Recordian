@@ -510,6 +510,7 @@ class StreamingHotwordCorrector:
         tier2_lexicon: Any | None = None,
         allow_near_pinyin: bool | None = None,
         on_correction: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._has_tier2_lexicon = tier2_lexicon is not None
         self._on_correction = on_correction
@@ -556,6 +557,9 @@ class StreamingHotwordCorrector:
         )
         self._endpoint = endpoint
         self._timeout_s = timeout_s
+        # Judge-budget clock only; finish() keeps real monotonic time so a
+        # test clock can never stall the caller-side wait bound.
+        self._clock = clock
         self._enabled = enabled
         self._provider = normalize_correction_provider(provider)
         self._jev_argv = tuple(jev_argv) if jev_argv else None
@@ -959,12 +963,14 @@ class StreamingHotwordCorrector:
     ) -> str:
         deterministic = job.deterministic
         updated = deterministic
-        deadline = time.monotonic() + max(0.0, timeout_s)
+        deadline = self._clock() + max(0.0, timeout_s)
 
         def ask(state: str, questions: dict[str, dict[str, Any]], **policy: Any) -> dict[str, str | None]:
-            if job.dropped or time.monotonic() >= deadline:
+            if job.dropped:
                 return {}
-            remaining = deadline - time.monotonic()
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return {}
             if self._provider == "jev":
                 if remaining < 0.15:
                     return {}
