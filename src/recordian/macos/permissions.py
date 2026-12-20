@@ -7,6 +7,8 @@ import subprocess
 import urllib.error
 import urllib.request
 
+from . import objc_runtime
+
 # Key → System Settings pane. Keys are the only values `open_privacy_settings` accepts,
 # so the URL handed to `open` can never be caller-controlled.
 PRIVACY_SETTINGS_URLS = {
@@ -26,19 +28,12 @@ def _framework(name: str) -> ctypes.CDLL:
 def microphone_authorization_status() -> str:
     """AVCaptureDevice authorization for audio; ``unknown`` when the framework call is unavailable."""
     try:
-        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        objc.objc_msgSend.restype = ctypes.c_uint64
-        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        avfoundation = _framework("AVFoundation")
-        media_type = ctypes.c_void_p.in_dll(avfoundation, "AVMediaTypeAudio")
-        status = objc.objc_msgSend(
-            objc.objc_getClass(b"AVCaptureDevice"),
-            objc.sel_registerName(b"authorizationStatusForMediaType:"),
-            media_type,
+        media_type = ctypes.c_void_p.in_dll(_framework("AVFoundation"), "AVMediaTypeAudio")
+        device_class = objc_runtime.get_class(b"AVCaptureDevice")
+        if not device_class:
+            return "unknown"
+        status = objc_runtime.send_integer(
+            device_class, b"authorizationStatusForMediaType:", (ctypes.c_void_p, media_type)
         )
     except (OSError, AttributeError, ValueError):
         return "unknown"

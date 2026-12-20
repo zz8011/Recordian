@@ -38,7 +38,11 @@ def _add_shared_options(parser: argparse.ArgumentParser, *, default: object) -> 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Shared options are accepted before or after the subcommand (``check --asr-endpoint …``, ``--open mic``)."""
+    """``--asr-endpoint`` and ``--open`` belong to the self-check and its settings shortcut.
+
+    They are accepted before or after ``check`` (``--check --asr-endpoint …``). ``run`` owns none of
+    them: it forwards everything to the dictation daemon, including its own ``--asr-endpoint``.
+    """
     parser = argparse.ArgumentParser(prog="recordian-macos", description="Recordian macOS 原生听写入口")
     parser.add_argument("--check", action="store_true", help="run the self-check and exit (same as `check`)")
     _add_shared_options(parser, default="")
@@ -47,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     after = argparse.ArgumentParser(add_help=False)
     _add_shared_options(after, default=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("run", parents=[after], help="start the hotkey dictation daemon (default)")
+    sub.add_parser("run", help="start the hotkey dictation daemon (default)")
     sub.add_parser("check", parents=[after], help="permission and connectivity self-check")
     sub.add_parser("devices", help="list AVFoundation audio devices")
     agent = sub.add_parser("launchagent", parents=[after], help="manage the login LaunchAgent")
@@ -112,21 +116,47 @@ def run_check(*, asr_endpoint: str = "") -> tuple[bool, list[str]]:
     return ok, lines
 
 
+_COMMANDS = {"run", "check", "devices", "launchagent", "menubar"}
+# Own top-level options and how many values each takes, so a daemon flag is never mistaken for a command.
+_OWN_OPTIONS = {"--check": 0, "--asr-endpoint": 1, "--open": 1, "-h": 0, "--help": 0}
+
+
+def _with_default_run(argv: list[str]) -> list[str]:
+    """Insert the implicit ``run`` unless the first non-option token is one of our subcommands.
+
+    Without this, ``recordian-macos --asr-provider http-cloud`` makes argparse read the option's
+    value as the subcommand and exit.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token.split("=", 1)[0] in _OWN_OPTIONS:
+            index += 1 + _OWN_OPTIONS[token.split("=", 1)[0]]
+            continue
+        if token in _COMMANDS or token == "-":
+            return argv
+        return [*argv[:index], "run", *argv[index:]]
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args, passthrough = parser.parse_known_args(argv)
-    asr_endpoint = str(args.asr_endpoint or "")
+    argv = sys.argv[1:] if argv is None else argv
+    args, passthrough = parser.parse_known_args(_with_default_run(argv))
     to_open = str(args.open or "")
-    if to_open:
+    if to_open:  # the settings shortcut wins over any subcommand
         return 0 if open_privacy_settings(to_open) else 1
     command = args.command or ("check" if args.check else "run")
     if command == "run":
-        # Everything the daemon understands (--hotkey, --asr-provider, …) passes through untouched.
-        sys.argv = [sys.argv[0], *passthrough]
+        # Everything the daemon understands passes through untouched: flags given after `run`, and
+        # (no subcommand given) every unknown flag, since the daemon's parser is the one that validates them.
+        # An --asr-endpoint given before the subcommand was consumed here, so hand it back rather than drop it.
+        forwarded_endpoint = ["--asr-endpoint", str(args.asr_endpoint)] if args.asr_endpoint else []
+        sys.argv = [sys.argv[0], *forwarded_endpoint, *passthrough]
     elif passthrough:
         parser.error(f"unrecognized arguments: {' '.join(passthrough)}")
     if command == "check":
-        ok, lines = run_check(asr_endpoint=asr_endpoint or _config_asr_endpoint())
+        ok, lines = run_check(asr_endpoint=str(args.asr_endpoint or "") or _config_asr_endpoint())
         print("\n".join(lines))
         return 0 if ok else 1
     if command == "devices":

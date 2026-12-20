@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import plistlib
 import subprocess
 import sys
+import time
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +16,7 @@ import pytest
 
 from recordian import linux_commit, linux_dictate, linux_notify, runtime_config
 from recordian.lexicon.context import DesktopContext, DesktopContextCache
-from recordian.macos import audio, cli, commit, context, launchagent, notify, permissions
+from recordian.macos import audio, cli, commit, context, launchagent, menubar, notify, objc_runtime, permissions
 
 IS_DARWIN = sys.platform == "darwin"
 
@@ -135,6 +137,39 @@ class TestDarwinBackendRouting:
         cmd = captured["cmd"]
         assert cmd[0] == "/opt/ffmpeg" and cmd[cmd.index("-f") + 1] == "avfoundation"
 
+    def test_avfoundation_always_records_pcm_even_when_ogg_is_configured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # P1-2: run_dictate_once names the capture input.wav, so the codec must be PCM whatever the config says.
+        captured: dict[str, object] = {}
+
+        class _Proc:
+            stdout = None
+
+            def __init__(self, cmd, **kwargs) -> None:
+                captured["cmd"] = cmd
+
+        monkeypatch.setattr(linux_dictate.subprocess, "Popen", _Proc)
+        monkeypatch.setattr(linux_dictate, "_record_stderr_sink", lambda: None)
+        args = Namespace(sample_rate=16000, channels=1, input_device="default", record_format="ogg")
+        linux_dictate.start_record_process(
+            args=args,
+            ffmpeg_bin="/opt/ffmpeg",
+            recorder_backend="avfoundation",
+            output_path=Path("/tmp/input.wav"),
+            duration_s=1.0,
+        )
+        cmd = list(captured["cmd"])
+        assert "pcm_s16le" in cmd and "libopus" not in cmd and cmd[-1] == "/tmp/input.wav"
+        with pytest.raises(ValueError):
+            audio.build_avfoundation_record_cmd(
+                ffmpeg_bin="ffmpeg",
+                output_path=Path("/tmp/a.ogg"),
+                duration_s=None,
+                sample_rate=16000,
+                channels=1,
+                input_device="default",
+                record_format="mp3",
+            )
+
     def test_parser_defaults_are_right_option_and_right_command(self) -> None:
         from recordian.arg_parser import build_parser
 
@@ -236,11 +271,78 @@ class TestPasteboardCommit:
 
 class TestPasteboardSnapshot:
     def test_refuses_to_destroy_non_text_clipboard_without_appkit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        writes: list[str] = []
         monkeypatch.setattr(commit, "snapshot_pasteboard", lambda: None)
         monkeypatch.setattr(commit, "clipboard_holds_plain_text", lambda: False)
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: "ORIGINAL IMAGE")
+        monkeypatch.setattr(commit, "write_clipboard_text", writes.append)
         with pytest.raises(commit.NonTextClipboardWithoutSnapshot, match="已取消上屏"):
             commit.paste_with_clipboard_restore("x")
-        assert commit.read_clipboard_text() != "x"
+        assert writes == []  # nothing was written, so the clipboard still holds the original
+
+    def test_refuses_when_clipboard_is_unreadable_without_appkit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        writes: list[str] = []
+        monkeypatch.setattr(commit, "snapshot_pasteboard", lambda: None)
+        monkeypatch.setattr(commit, "clipboard_holds_plain_text", lambda: True)
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: None)
+        monkeypatch.setattr(commit, "write_clipboard_text", writes.append)
+        with pytest.raises(commit.NonTextClipboardWithoutSnapshot):
+            commit.paste_with_clipboard_restore("x")
+        assert writes == []
+
+    def test_paste_exception_still_restores_and_never_writes_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # P1-3 regression: written_count lived inside the try, and a None read reached pbcopy.
+        writes: list[str] = []
+
+        def _write(text: str) -> None:
+            assert isinstance(text, str)
+            writes.append(text)
+
+        def _boom() -> None:
+            raise OSError("no key event")
+
+        monkeypatch.setattr(commit, "snapshot_pasteboard", lambda: None)
+        monkeypatch.setattr(commit, "clipboard_holds_plain_text", lambda: True)
+        monkeypatch.setattr(commit, "write_clipboard_text", _write)
+        monkeypatch.setattr(commit, "press_command_v", _boom)
+        readings = iter(["original", "dictated", "original"])
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: next(readings))
+        with pytest.raises(OSError):
+            commit.paste_with_clipboard_restore("dictated")
+        assert writes == ["dictated", "original"]
+
+        # The clipboard no longer holds our text when the restore runs: leave the newer content alone.
+        writes.clear()
+        readings = iter(["original", "copied elsewhere"])
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: next(readings))
+        with pytest.raises(OSError):
+            commit.paste_with_clipboard_restore("dictated")
+        assert writes == ["dictated"]
+
+    def test_restore_with_snapshot_even_when_visible_text_is_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # P1-4A: the original carried HTML next to the same plain text; pbcopy dropped the HTML.
+        rich = [[("public.utf8-plain-text", b"same"), ("public.html", b"<b>same</b>")]]
+        restored: list[object] = []
+        monkeypatch.setattr(commit, "snapshot_pasteboard", lambda: rich)
+        monkeypatch.setattr(commit, "pasteboard_change_count", lambda: 7)
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: "same")
+        monkeypatch.setattr(commit, "write_clipboard_text", lambda _text: None)
+        monkeypatch.setattr(commit, "press_command_v", lambda: None)
+        monkeypatch.setattr(commit.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(commit, "_restore_pasteboard", lambda snap: restored.append(snap) or True)
+        assert commit.paste_with_clipboard_restore("same") == "clipboard_restored"
+        assert restored == [rich]
+
+    def test_text_only_path_still_reports_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        writes: list[str] = []
+        monkeypatch.setattr(commit, "snapshot_pasteboard", lambda: None)
+        monkeypatch.setattr(commit, "clipboard_holds_plain_text", lambda: True)
+        monkeypatch.setattr(commit, "read_clipboard_text", lambda: "same")
+        monkeypatch.setattr(commit, "write_clipboard_text", writes.append)
+        monkeypatch.setattr(commit, "press_command_v", lambda: None)
+        monkeypatch.setattr(commit.time, "sleep", lambda _s: None)
+        assert commit.paste_with_clipboard_restore("same") == "clipboard_unchanged"
+        assert writes == ["same"]
 
     def test_exact_restore_uses_change_count_not_content(self, monkeypatch: pytest.MonkeyPatch) -> None:
         image = [[("public.png", b"\x89PNG\r\n\x1a\n" + bytes(256))]]
@@ -328,6 +430,59 @@ class TestContextAndPermissions:
         )
         assert DesktopContextCache().current().app_class == "hypr"
 
+    def test_plain_text_probe_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # P1-5: an unreadable pasteboard must never be treated as safe to overwrite.
+        monkeypatch.setattr(commit.ctypes, "CDLL", lambda _path: (_ for _ in ()).throw(OSError("no libobjc")))
+        assert commit.clipboard_holds_plain_text() is False
+        monkeypatch.setattr(commit.ctypes, "CDLL", lambda _path: None)
+        monkeypatch.setattr(commit.objc_runtime, "get_class", lambda _name: None)
+        assert commit.clipboard_holds_plain_text() is False
+
+    def test_objc_runtime_never_restyles_the_shared_message_send(self) -> None:
+        # P1-5: signatures are bound per CFUNCTYPE, so concurrent callers cannot race on one attribute.
+        library = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        send = library.objc_msgSend
+        objc_runtime.send(0, b"anything", (ctypes.c_void_p, 0))
+        objc_runtime.send_integer(0, b"count")
+        assert send.restype is ctypes.c_int and send.argtypes is None
+        signature = (objc_runtime.OBJECT, objc_runtime.OBJECT)
+        bound = objc_runtime._bind("objc_msgSend", objc_runtime.OBJECT, signature)
+        assert callable(bound) and objc_runtime._bind("objc_msgSend", objc_runtime.OBJECT, signature) is bound
+        assert objc_runtime.get_class(b"No Such Class") is None and objc_runtime.get_class(b"NSObject")
+
+    @pytest.mark.skipif(not IS_DARWIN, reason="libobjc calls need macOS")
+    def test_objc_runtime_threads_do_not_crash(self) -> None:
+        import threading
+
+        results: list[object] = []
+        errors: list[BaseException] = []
+
+        def _worker(kind: str) -> None:
+            try:
+                for _ in range(2000):
+                    string = objc_runtime.send(objc_runtime.get_class(b"NSString"), b"stringWithUTF8String:", (ctypes.c_char_p, b"x"))
+                    if kind == "int":
+                        results.append(objc_runtime.send_integer(string, b"length"))
+                    else:
+                        results.append(objc_runtime.send(string, b"uppercaseString"))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        # Two return-ABIs x 8 threads interleave the same selector with different signatures.
+        threads = [threading.Thread(target=_worker, args=(kind,)) for kind in ("int", "object") for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors and len(results) == 16 * 2000
+
+    def test_context_probe_survives_null_pointers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(context.objc_runtime, "get_class", lambda _name: 0)
+        assert context.frontmost_app_name() == ""
+        monkeypatch.setattr(context.objc_runtime, "get_class", lambda _name: 1)
+        monkeypatch.setattr(context.objc_runtime, "send", lambda *_a, **_k: None)
+        assert context.frontmost_app_name() == ""
+
     def test_settings_urls_and_allowlist(self, monkeypatch: pytest.MonkeyPatch) -> None:
         opened: list[str] = []
         monkeypatch.setattr(permissions.subprocess, "run", lambda cmd, **k: opened.append(cmd) or SimpleNamespace(returncode=0))
@@ -400,6 +555,61 @@ class TestMacosCli:
         monkeypatch.setattr(cli.shutil, "which", lambda _: "/usr/bin/ffmpeg")
         assert cli.main(["run"]) == 1
         assert "未检测到麦克风设备" in capsys.readouterr().err
+
+    def test_run_forwards_daemon_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # P1-6: the daemon owns --asr-endpoint; the wrapper must forward, never consume or reject it.
+        seen: list[list[str]] = []
+        monkeypatch.setattr(cli.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+        monkeypatch.setattr(cli, "choose_record_backend", lambda _ffmpeg: "avfoundation")
+        monkeypatch.setattr(sys, "argv", ["recordian-macos"])
+        monkeypatch.setattr("recordian.hotkey_dictate.main", lambda: seen.append(sys.argv[1:]))
+        endpoint = "http://asr.invalid:8000/v1/audio/transcriptions"
+        assert cli.main(["run", "--asr-provider", "http-cloud", "--asr-endpoint", endpoint, "--hotkey", "<alt_r>"]) == 0
+        assert cli.main(["--asr-provider", "http-cloud", "--hotkey", "<cmd_r>"]) == 0  # no subcommand = run
+        assert cli.main(["--asr-endpoint", endpoint]) == 0  # consumed before the subcommand, handed back
+        assert cli.main(["run", "--asr-endpoint", endpoint]) == 0
+        assert seen == [
+            ["--asr-provider", "http-cloud", "--asr-endpoint", endpoint, "--hotkey", "<alt_r>"],
+            ["--asr-provider", "http-cloud", "--hotkey", "<cmd_r>"],
+            ["--asr-endpoint", endpoint],
+            ["--asr-endpoint", endpoint],
+        ]
+
+    def test_check_keeps_its_own_endpoint(self, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        endpoints: list[str] = []
+        monkeypatch.setattr(cli, "run_check", lambda *, asr_endpoint: endpoints.append(asr_endpoint) or (True, []))
+        assert cli.main(["check", "--asr-endpoint", "http://a"]) == 0
+        assert cli.main(["--check", "--asr-endpoint", "http://b"]) == 0
+        assert endpoints == ["http://a", "http://b"]
+
+    def test_stop_daemon_reaps_terminates_and_kills_on_timeout(self) -> None:
+        # P1-7: an unreaped daemon stays a zombie and keeps hotkey-dictate.lock.
+        import subprocess
+
+        assert menubar.stop_daemon(None) == "already_exited"
+        exited = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited.wait()
+        assert menubar.stop_daemon(exited) == "already_exited"
+
+        def _daemon(ignore_term: str) -> subprocess.Popen[bytes]:
+            # Trailing command keeps sh from exec-ing sleep, which would drop the trap.
+            daemon = subprocess.Popen(["/bin/sh", "-c", f"trap '{ignore_term}' TERM; sleep 60 || :"])
+            time.sleep(0.5)  # let the trap be installed before the signal arrives
+            return daemon
+
+        polite = _daemon('-')
+        try:
+            assert menubar.stop_daemon(polite) == "terminated"
+            assert polite.poll() is not None  # reaped by wait()
+        finally:
+            menubar.stop_daemon(polite)
+        stubborn = _daemon('')
+        try:
+            started = time.perf_counter()
+            assert menubar.stop_daemon(stubborn) == "killed"
+            assert stubborn.poll() is not None and time.perf_counter() - started >= 3.0
+        finally:
+            menubar.stop_daemon(stubborn)
 
     def test_launchagent_plist(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         # launchctl must stay mocked: a real bootstrap registers the agent in the user's GUI session.

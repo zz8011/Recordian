@@ -14,6 +14,23 @@ MISSING_DEPS_MESSAGE = "菜单栏状态不可用：未安装 rumps（可选依�
 DAEMON_ARGV = [sys.executable, "-m", "recordian.macos.cli", "run"]
 
 
+def stop_daemon(daemon: subprocess.Popen[bytes] | None) -> str:
+    """Stop a dictation daemon and reap it, so no zombie is left holding the hotkey lock.
+
+    Returns ``"already_exited"``, ``"terminated"`` or ``"killed"``.
+    """
+    if daemon is None or daemon.poll() is not None:
+        return "already_exited"
+    daemon.terminate()
+    try:
+        daemon.wait(timeout=3)
+        return "terminated"
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+        daemon.wait(timeout=2)
+        return "killed"
+
+
 def build_app(*, spawn_argv: list[str] = DAEMON_ARGV) -> Any | None:
     try:
         import rumps
@@ -27,9 +44,8 @@ def build_app(*, spawn_argv: list[str] = DAEMON_ARGV) -> Any | None:
 
         @rumps.clicked("开始/停止听写")
         def _toggle(self, _sender: object) -> None:
-            daemon = self._daemon
-            if daemon is not None and daemon.poll() is None:
-                daemon.terminate()
+            if self._daemon is not None and self._daemon.poll() is None:
+                stop_daemon(self._daemon)
                 self._daemon = None
                 self.title = "●"
                 return
@@ -45,8 +61,7 @@ def build_app(*, spawn_argv: list[str] = DAEMON_ARGV) -> Any | None:
 
         @rumps.clicked("退出")
         def _quit(self, _sender: object) -> None:
-            if self._daemon is not None and self._daemon.poll() is None:
-                self._daemon.terminate()
+            stop_daemon(self._daemon)
             rumps.quit_application()
 
     return RecordianApp()

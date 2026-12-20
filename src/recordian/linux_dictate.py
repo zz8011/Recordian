@@ -684,7 +684,8 @@ def start_record_process(
             sample_rate=args.sample_rate,
             channels=args.channels,
             input_device=args.input_device,
-            record_format=args.record_format,
+            # run_dictate_once names the file .wav: the codec must match or ffmpeg refuses the output.
+            record_format="wav",
             enable_monitor=monitor_enabled,
         )
     elif recorder_backend == "ffmpeg-pulse":
