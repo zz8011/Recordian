@@ -147,7 +147,12 @@ class TestDarwinBackendRouting:
             def __init__(self, cmd, **kwargs) -> None:
                 captured["cmd"] = cmd
 
+            def poll(self) -> int:
+                return 0
+
         monkeypatch.setattr(linux_dictate.subprocess, "Popen", _Proc)
+        # The fake process is registered for atexit cleanup; keep that registry clean.
+        monkeypatch.setattr(linux_dictate, "_ACTIVE_PROCESSES", [])
         monkeypatch.setattr(linux_dictate, "_record_stderr_sink", lambda: None)
         args = Namespace(sample_rate=16000, channels=1, input_device="default", record_format="ogg")
         linux_dictate.start_record_process(
