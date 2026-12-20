@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -79,7 +80,15 @@ class DesktopContextCache:
         probe_fn: Any = None,
     ) -> None:
         self._ttl_s = max(0.0, float(ttl_s))
-        self._probe_fn = probe_fn or probe_hyprland_window
+        if probe_fn is not None:
+            self._probe_fn = probe_fn
+        elif sys.platform == "darwin":
+            # hyprctl does not exist here; use the permission-free window-server probe instead.
+            from ..macos.context import probe_darwin_window
+
+            self._probe_fn = probe_darwin_window
+        else:
+            self._probe_fn = probe_hyprland_window
         self._lock = threading.Lock()
         self._cached = DesktopContext()
         self._cached_at = 0.0

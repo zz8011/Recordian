@@ -189,7 +189,7 @@ def normalize_record_backend(value: object, *, fallback: str = "auto") -> str:
     return _normalize_choice(
         value,
         fallback=fallback,
-        allowed={"auto", "ffmpeg-pulse", "arecord"},
+        allowed={"auto", "ffmpeg-pulse", "arecord", "avfoundation"},
         aliases={"ffmpeg": "ffmpeg-pulse"},
     )
 
@@ -218,7 +218,7 @@ def normalize_commit_backend(
     fallback: str = "auto",
     allow_auto_fallback: bool = True,
 ) -> str:
-    allowed = {"none", "auto", "fcitx", "wtype", "xdotool", "xdotool-clipboard", "stdout"}
+    allowed = {"none", "auto", "fcitx", "wtype", "xdotool", "xdotool-clipboard", "macos-pasteboard", "stdout"}
     if allow_auto_fallback:
         allowed.add("auto-fallback")
     return _normalize_choice(
@@ -233,7 +233,7 @@ def normalize_notify_backend(value: object, *, fallback: str = "auto") -> str:
     return _normalize_choice(
         value,
         fallback=fallback,
-        allowed={"none", "auto", "notify-send", "stdout"},
+        allowed={"none", "auto", "notify-send", "osascript", "stdout"},
     )
 
 

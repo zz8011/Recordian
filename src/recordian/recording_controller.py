@@ -31,6 +31,7 @@ from .linux_dictate import (
     RecordProcessHandle,
     choose_record_backend,
     create_provider,
+    recording_file_suffix,
     run_dictate_once,
     start_record_process,
     stop_record_process,
@@ -582,10 +583,7 @@ def build_ptt_hotkey_handlers(
                 )
             _set_state("recording_state", RecordingState.RECORDING)
             temp_dir = TemporaryDirectory(prefix="recordian-ptt-")
-            suffix = ".ogg" if args.record_format == "ogg" else ".wav"
-            if recorder_backend == "arecord":
-                suffix = ".wav"
-            audio_path = Path(temp_dir.name) / f"input{suffix}"
+            audio_path = Path(temp_dir.name) / f"input{recording_file_suffix(recorder_backend, str(args.record_format))}"
             output_mute = begin_output_mute()
             record_handle = start_record_process(
                 args=args,

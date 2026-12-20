@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,7 @@ def test_build_arecord_cmd_uses_input_device_when_provided() -> None:
 
 
 def test_choose_record_backend_auto_fallback_arecord(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")  # Linux-only fallback order
     monkeypatch.setattr("recordian.linux_dictate._ffmpeg_supports_pulse", lambda _: False)
     monkeypatch.setattr("recordian.linux_dictate.which", lambda cmd: "/usr/bin/arecord" if cmd == "arecord" else None)
     assert choose_record_backend("auto", "/tmp/ffmpeg") == "arecord"

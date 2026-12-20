@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="")
     parser.add_argument("--enable-notify", dest="enable_notify", action="store_true", default=True)
     parser.add_argument("--no-notify", dest="enable_notify", action="store_false")
-    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "stdout"], default="auto")
+    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "osascript", "stdout"], default="auto")
     parser.add_argument("--paste-delay-ms", type=int, default=100)
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--log-file", default="")

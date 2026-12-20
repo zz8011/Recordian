@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Recordian tray GUI with waveform overlay.")
     parser.add_argument("--config-path", default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--no-auto-start", action="store_true")
-    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "stdout"], default="auto")
+    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "osascript", "stdout"], default="auto")
     return parser
 
 

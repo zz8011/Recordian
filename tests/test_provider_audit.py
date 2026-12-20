@@ -685,9 +685,11 @@ def write_real_ogg(tmp_path, *, seconds=0.12):
     return path
 
 
-def test_legacy_default_ogg_roundtrip_real_ffmpeg_flask(tmp_path, legacy_asr_route):
+def test_legacy_default_ogg_roundtrip_real_ffmpeg_flask(tmp_path, legacy_asr_route, monkeypatch):
     from recordian.arg_parser import build_parser
 
+    # Linux default; macOS ships wav as its platform default.
+    monkeypatch.setattr(sys, "platform", "linux")
     assert build_parser().parse_args([]).record_format == "ogg"
     path = write_real_ogg(tmp_path)
     provider, uploads, calls = legacy_asr_route

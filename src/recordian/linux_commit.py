@@ -691,6 +691,11 @@ def send_hard_enter(committer: TextCommitter) -> CommitResult:
 
         if target_backend in {"none", "stdout"}:
             return CommitResult(backend=backend, committed=False, detail="hard_enter_unsupported_backend")
+        if target_backend == "macos-pasteboard":
+            from .macos.commit import MacPasteboardCommitter
+
+            if isinstance(target_committer, MacPasteboardCommitter):
+                return target_committer.send_enter()
 
         address = getattr(target_committer, "target_window_address", "")
         if not address and target_backend == "wayland-clipboard":
@@ -1141,6 +1146,11 @@ def resolve_committer(backend: str, *, target_window_id: int | None = None) -> T
         - Tries: xdotool-clipboard → xdotool → wtype → stdout
     """
     normalized = backend.strip().lower()
+    if sys.platform == "darwin" and normalized in {"auto", "auto-fallback", "macos-pasteboard"}:
+        # macOS has none of the X11/Wayland tools below; pasteboard + ⌘V is the native path.
+        from .macos.commit import MacPasteboardCommitter
+
+        return MacPasteboardCommitter()
     if normalized == "none":
         return NoopCommitter()
     if normalized == "stdout":
