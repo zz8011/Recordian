@@ -48,6 +48,7 @@ def _corrector(hotwords: list[str], session: _Session | None = None, **kwargs: o
         enabled=bool(kwargs.get("enabled", False)),
         provider=str(kwargs.get("provider", "semif")),
         session=session,
+        clock=kwargs.get("clock", time.monotonic),
     )
 
 
@@ -97,8 +98,7 @@ def test_one_span_one_budget_and_number_stays() -> None:
     pytest.importorskip("pypinyin")
 
     def handler(call: dict[str, object]) -> dict[str, object]:
-        # Allow small floating-point error from time.monotonic() arithmetic
-        assert abs(call["timeout"] - 0.12) < 0.001
+        assert call["timeout"] == pytest.approx(0.12, abs=1e-9)
         time.sleep(0.04)
         criteria = call["json"]["questions"]["pick"]["criteria"]
         assert list(criteria) == ["keep", "c0"]
@@ -107,7 +107,7 @@ def test_one_span_one_budget_and_number_stays() -> None:
         return _peaked("c0", criteria)
 
     session = _Session(handler)
-    corrector = _corrector(["时期"], session=session, enabled=True, timeout_s=0.12)
+    corrector = _corrector(["时期"], session=session, enabled=True, timeout_s=0.12, clock=lambda: 100.0)
     try:
         started = time.monotonic()
         assert corrector.submit("今天十七度，桌上有石器和湿气") == "今天十七度，桌上有石器和湿气"
@@ -300,14 +300,14 @@ def test_finish_without_submit_uses_one_budget() -> None:
     pytest.importorskip("pypinyin")
 
     def handler(call: dict[str, object]) -> dict[str, object]:
-        assert abs(call["timeout"] - 0.12) < 0.001
+        assert call["timeout"] == pytest.approx(0.12, abs=1e-9)
         criteria = call["json"]["questions"]["pick"]["criteria"]
         assert len(criteria) <= 8
         assert "keep" in criteria
         return _peaked("keep", criteria)
 
     session = _Session(handler)
-    corrector = _corrector(["时期"], session=session, enabled=True, timeout_s=0.12)
+    corrector = _corrector(["时期"], session=session, enabled=True, timeout_s=0.12, clock=lambda: 100.0)
     try:
         assert corrector._thread is None
         started = time.monotonic()
@@ -320,6 +320,29 @@ def test_finish_without_submit_uses_one_budget() -> None:
     finally:
         corrector.close()
         assert time.monotonic() >= 0
+
+
+def test_judge_clock_deduction_and_exhausted_budget_skips_request() -> None:
+    now = [100.0]
+    seen_timeouts: list[float] = []
+
+    def handler(call: dict[str, object]) -> dict[str, object]:
+        seen_timeouts.append(float(call["timeout"]))
+        now[0] += 0.08
+        return {"answers": _role_answers({"role": "tool"})}
+
+    session = _Session(handler)
+    corrector = _alias_corrector(session, timeout_s=0.15, clock=lambda: now[0])
+    try:
+        text = "打开jeff工具检查这个项目，重新安装jeff浏览器插件，启动jeff服务"
+        result = corrector.finish(text)
+        assert seen_timeouts == [pytest.approx(0.15, abs=1e-9), pytest.approx(0.07, abs=1e-9)]
+        # 时钟推进 0.16s 耗尽 0.15s 预算后，第三个分句的 ask() 直接返回 {}
+        # 不再发出请求，保留已判定的前两个结果且不误改第三分句。
+        assert len(session.calls) == 2
+        assert result == "打开jev工具检查这个项目，重新安装jev浏览器插件，启动jeff服务"
+    finally:
+        corrector.close()
 
 
 def test_close_does_not_wait_out_a_slow_request() -> None:
