@@ -443,17 +443,68 @@ class TestContextAndPermissions:
         monkeypatch.setattr(commit.objc_runtime, "get_class", lambda _name: None)
         assert commit.clipboard_holds_plain_text() is False
 
-    def test_objc_runtime_never_restyles_the_shared_message_send(self) -> None:
+    def test_objc_runtime_never_restyles_the_shared_message_send(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # P1-5: signatures are bound per CFUNCTYPE, so concurrent callers cannot race on one attribute.
-        library = ctypes.CDLL("/usr/lib/libobjc.dylib")
-        send = library.objc_msgSend
-        objc_runtime.send(0, b"anything", (ctypes.c_void_p, 0))
-        objc_runtime.send_integer(0, b"count")
-        assert send.restype is ctypes.c_int and send.argtypes is None
+        # Loader, cast and CFUNCTYPE are faked so the binding logic runs unchanged on hosts without libobjc.
+        class _FuncPtr:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.restype = ctypes.c_int  # ctypes' default; it must survive every call below
+                self.argtypes = None
+
+        pointer = _FuncPtr("objc_msgSend")
+        loaded: list[str] = []
+        library = SimpleNamespace(
+            objc_msgSend=pointer,
+            objc_getClass=_FuncPtr("objc_getClass"),
+            sel_registerName=_FuncPtr("sel_registerName"),
+        )
+        signatures: list[tuple[object, ...]] = []
+        calls: list[tuple[str, tuple[object, ...]]] = []
+
+        def _cfunctype(restype, *argtypes):
+            signature = (restype, *argtypes)
+            signatures.append(signature)
+
+            def _bound(address):
+                def _call(*args):
+                    calls.append((address, args))
+                    return None if restype is objc_runtime.OBJECT else 0  # NULL, as CFUNCTYPE yields it
+
+                return _call
+
+            return _bound
+
+        monkeypatch.setattr(ctypes, "CDLL", lambda path: loaded.append(path) or library)
+        monkeypatch.setattr(ctypes, "cast", lambda func, _type: SimpleNamespace(value=func.name))
+        monkeypatch.setattr(ctypes, "CFUNCTYPE", _cfunctype)
+        monkeypatch.setattr(objc_runtime, "_BOUND", {})
+
+        assert objc_runtime.send(0, b"anything", (ctypes.c_void_p, 0)) is None
+        assert objc_runtime.send_integer(0, b"count") == 0
+        assert pointer.restype is ctypes.c_int and pointer.argtypes is None
         signature = (objc_runtime.OBJECT, objc_runtime.OBJECT)
         bound = objc_runtime._bind("objc_msgSend", objc_runtime.OBJECT, signature)
         assert callable(bound) and objc_runtime._bind("objc_msgSend", objc_runtime.OBJECT, signature) is bound
-        assert objc_runtime.get_class(b"No Such Class") is None and objc_runtime.get_class(b"NSObject")
+        # objc_msgSend with an argument, sel_registerName, then the 2-argument send for each return type:
+        # four distinct signatures, each bound exactly once (the explicit _bind below is a cache hit).
+        assert signatures == [
+            (objc_runtime.OBJECT, objc_runtime.OBJECT, objc_runtime.OBJECT, ctypes.c_void_p),
+            (objc_runtime.OBJECT, ctypes.c_char_p),
+            (objc_runtime.INTEGER, objc_runtime.OBJECT, objc_runtime.OBJECT),
+            (objc_runtime.OBJECT, objc_runtime.OBJECT, objc_runtime.OBJECT),
+        ]
+        # Binding makes no native call. Each send then resolves its selector (NULL here) and is
+        # invoked once with that NULL selector; an object result of NULL comes back as None while an
+        # integer result of 0 comes back as 0.
+        assert calls == [
+            ("sel_registerName", (b"anything",)),
+            ("objc_msgSend", (0, None, 0)),
+            ("sel_registerName", (b"count",)),
+            ("objc_msgSend", (0, None)),
+        ]
+        assert loaded and set(loaded) == {"/usr/lib/libobjc.dylib"}
+        assert pointer.restype is ctypes.c_int and pointer.argtypes is None
 
     @pytest.mark.skipif(not IS_DARWIN, reason="libobjc calls need macOS")
     def test_objc_runtime_threads_do_not_crash(self) -> None:
@@ -482,8 +533,17 @@ class TestContextAndPermissions:
         assert not errors and len(results) == 16 * 2000
 
     def test_context_probe_survives_null_pointers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The framework loader is faked, so the NULL handling runs unchanged on hosts without AppKit.
+        loaded: list[str] = []
+        monkeypatch.setattr(context.ctypes, "CDLL", lambda path: loaded.append(path))
+        monkeypatch.setattr(
+            context.objc_runtime,
+            "_bind",
+            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("a NULL probe must not reach libobjc")),
+        )
         monkeypatch.setattr(context.objc_runtime, "get_class", lambda _name: 0)
         assert context.frontmost_app_name() == ""
+        assert loaded == ["/System/Library/Frameworks/AppKit.framework/AppKit"]
         monkeypatch.setattr(context.objc_runtime, "get_class", lambda _name: 1)
         monkeypatch.setattr(context.objc_runtime, "send", lambda *_a, **_k: None)
         assert context.frontmost_app_name() == ""
