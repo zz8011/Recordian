@@ -68,7 +68,15 @@ def resolve_notifier(backend: str) -> Notifier:
         return StdoutNotifier()
     if normalized == "notify-send":
         return NotifySendNotifier()
+    if normalized == "osascript":
+        from .macos.notify import OSAScriptNotifier
+
+        return OSAScriptNotifier()
     if normalized == "auto":
+        if sys.platform == "darwin" and which("osascript"):
+            from .macos.notify import OSAScriptNotifier
+
+            return OSAScriptNotifier()
         if which("notify-send"):
             return NotifySendNotifier()
         return StdoutNotifier()

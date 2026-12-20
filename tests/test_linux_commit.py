@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -1115,6 +1116,8 @@ def test_send_paste_shortcut_uses_ctrl_shift_v_for_ghostty(monkeypatch):
 
 def test_resolve_committer_auto_with_electron_window(monkeypatch):
     """测试 auto 模式检测到 Electron 窗口时使用 xdotool-clipboard"""
+    # Linux X11/Wayland routing: pinned so the macOS-native "auto" route does not take over on a dev Mac.
+    monkeypatch.setattr(sys, "platform", "linux")
     from recordian.linux_commit import resolve_committer
 
     def _fake_is_electron(wid):
@@ -1135,6 +1138,8 @@ def test_resolve_committer_auto_with_electron_window(monkeypatch):
 
 def test_resolve_committer_auto_fallback_creates_fallback_chain(monkeypatch):
     """测试 auto-fallback 模式创建降级链"""
+    # Linux X11/Wayland routing: pinned so the macOS-native "auto" route does not take over on a dev Mac.
+    monkeypatch.setattr(sys, "platform", "linux")
     from recordian.linux_commit import CommitterWithFallback, resolve_committer
 
     monkeypatch.setattr("recordian.linux_commit.which", lambda x: "/usr/bin/" + x)
@@ -1263,6 +1268,8 @@ def test_fcitx_committer_sends_commit_text(monkeypatch):
 
 def test_auto_prefers_fcitx_when_channel_is_up(monkeypatch):
     from recordian.linux_commit import CommitterWithFallback, resolve_committer
+    # Linux X11/Wayland routing: pinned so the macOS-native "auto" route does not take over on a dev Mac.
+    monkeypatch.setattr(sys, "platform", "linux")
 
     monkeypatch.setattr("recordian.linux_commit.which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr("recordian.linux_commit._fcitx_channel_available", lambda: True)
@@ -1276,6 +1283,8 @@ def test_auto_prefers_fcitx_when_channel_is_up(monkeypatch):
 
 def test_streaming_committer_keeps_fcitx_channel(monkeypatch):
     from recordian.linux_commit import FcitxCommitter, resolve_committer, resolve_streaming_committer
+    # Linux X11/Wayland routing: pinned so the macOS-native "auto" route does not take over on a dev Mac.
+    monkeypatch.setattr(sys, "platform", "linux")
 
     monkeypatch.setattr("recordian.linux_commit.which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr("recordian.linux_commit._fcitx_channel_available", lambda: True)

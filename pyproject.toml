@@ -30,6 +30,7 @@ recordian-tray = "recordian.tray_gui:main"
 recordian-remote-paste-agent = "recordian.remote_paste.agent:main"
 recordian-agent = "recordian.agent_panel:main"
 recordian-lex = "recordian.lexicon.cli:main"
+recordian-macos = "recordian.macos.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

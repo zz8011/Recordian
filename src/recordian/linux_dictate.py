@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -257,13 +258,23 @@ def add_dictate_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--record-format", choices=["ogg", "wav"], default="ogg")
     parser.add_argument(
         "--record-backend",
-        choices=["auto", "ffmpeg-pulse", "arecord"],
+        choices=["auto", "ffmpeg-pulse", "arecord", "avfoundation"],
         default="auto",
-        help="Recorder backend: auto picks ffmpeg(pulse) then arecord",
+        help="Recorder backend: auto picks ffmpeg(pulse) then arecord, or avfoundation on macOS",
     )
     parser.add_argument(
         "--commit-backend",
-        choices=["none", "auto", "auto-fallback", "fcitx", "wtype", "xdotool", "xdotool-clipboard", "stdout"],
+        choices=[
+            "none",
+            "auto",
+            "auto-fallback",
+            "fcitx",
+            "wtype",
+            "xdotool",
+            "xdotool-clipboard",
+            "macos-pasteboard",
+            "stdout",
+        ],
         default="auto",
     )
     parser.add_argument(
@@ -478,6 +489,10 @@ def _ffmpeg_supports_pulse(ffmpeg_bin: str) -> bool:
 
 
 def choose_record_backend(requested_backend: str, ffmpeg_bin: str | None) -> str:
+    if sys.platform == "darwin" and requested_backend in {"auto", "avfoundation"}:
+        from .macos.audio import choose_record_backend as choose_macos_record_backend
+
+        return choose_macos_record_backend(ffmpeg_bin)
     if requested_backend == "ffmpeg-pulse":
         if ffmpeg_bin is None:
             raise RuntimeError("ffmpeg unavailable for ffmpeg-pulse backend")
@@ -658,8 +673,21 @@ def start_record_process(
     duration_s: float | None,
     enable_monitor: bool = False,
 ) -> RecordProcessHandle:
-    monitor_enabled = bool(enable_monitor and recorder_backend == "ffmpeg-pulse")
-    if recorder_backend == "ffmpeg-pulse":
+    monitor_enabled = bool(enable_monitor and recorder_backend in {"ffmpeg-pulse", "avfoundation"})
+    if recorder_backend == "avfoundation":
+        from .macos.audio import build_avfoundation_record_cmd
+
+        record_cmd = build_avfoundation_record_cmd(
+            ffmpeg_bin=str(ffmpeg_bin),
+            output_path=output_path,
+            duration_s=duration_s,
+            sample_rate=args.sample_rate,
+            channels=args.channels,
+            input_device=args.input_device,
+            record_format=args.record_format,
+            enable_monitor=monitor_enabled,
+        )
+    elif recorder_backend == "ffmpeg-pulse":
         assert ffmpeg_bin is not None
         record_cmd = build_ffmpeg_record_cmd(
             ffmpeg_bin=ffmpeg_bin,
@@ -752,7 +780,7 @@ def stop_record_process(
         return
 
     # 发送信号
-    if recorder_backend == "ffmpeg-pulse":
+    if recorder_backend in {"ffmpeg-pulse", "avfoundation"}:
         proc.send_signal(signal.SIGINT)
     else:
         proc.send_signal(signal.SIGTERM)
@@ -925,8 +953,8 @@ def run_dictate_once(
     provider = provider or create_provider(args)
 
     suffix = ".ogg" if args.record_format == "ogg" else ".wav"
-    if recorder_backend == "arecord":
-        # arecord writes wav directly.
+    if recorder_backend in {"arecord", "avfoundation"}:
+        # arecord writes wav directly; wav keeps the macOS path lossless for ASR.
         suffix = ".wav"
     with TemporaryDirectory(prefix="recordian-dictate-") as temp_dir:
         audio_path = Path(temp_dir) / f"input{suffix}"

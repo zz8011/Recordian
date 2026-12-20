@@ -7,6 +7,7 @@ Provides :func:`build_parser`, :func:`parse_args_with_config`,
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,11 @@ _DEFAULT_SOUND_OFF = default_sound_off_path()
 # ---------------------------------------------------------------------------
 # build_parser
 # ---------------------------------------------------------------------------
+# macOS defaults: Right Option is push-to-talk, Right Command toggles hands-free dictation.
+# An explicit flag or a value in hotkey.json still wins: these are only argparse defaults.
+_PLATFORM_DEFAULTS = {"darwin": {"hotkey": "<alt_r>", "toggle_hotkey": "<cmd_r>", "record_format": "wav"}}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Global hotkey dictation daemon: press hotkey to record, transcribe, and commit."
@@ -83,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-path", default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--no-load-config", action="store_true")
     parser.add_argument("--save-config", action="store_true")
-    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "stdout"], default="auto")
+    parser.add_argument("--notify-backend", choices=["none", "auto", "notify-send", "osascript", "stdout"], default="auto")
     parser.add_argument(
         "--warmup",
         action=argparse.BooleanOptionalAction,
@@ -506,6 +512,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Declare a context-dependent alias (e.g. 'jeff→jev::软件工具'); judged by semantic role, never replaced unconditionally",
     )
     add_dictate_args(parser)
+    platform_defaults = _PLATFORM_DEFAULTS.get(sys.platform)
+    if platform_defaults:
+        parser.set_defaults(**platform_defaults)
     return parser
 
 
