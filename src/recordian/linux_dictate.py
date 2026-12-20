@@ -941,6 +941,17 @@ def transcribe_and_commit(
     return text, transcribe_latency_ms, getattr(asr, "detected_language", None), commit_info
 
 
+def recording_file_suffix(recorder_backend: str, record_format: str) -> str:
+    """Authoritative capture suffix for a recorder backend.
+
+    arecord writes wav natively and avfoundation always encodes pcm_s16le (16 kHz mono), so both
+    force .wav whatever the container config says; other ffmpeg backends follow the configured format.
+    """
+    if recorder_backend in {"arecord", "avfoundation"}:
+        return ".wav"
+    return ".ogg" if record_format == "ogg" else ".wav"
+
+
 def run_dictate_once(
     args: argparse.Namespace,
     *,
@@ -953,10 +964,7 @@ def run_dictate_once(
     committer = committer or create_committer(args)
     provider = provider or create_provider(args)
 
-    suffix = ".ogg" if args.record_format == "ogg" else ".wav"
-    if recorder_backend in {"arecord", "avfoundation"}:
-        # arecord writes wav directly; wav keeps the macOS path lossless for ASR.
-        suffix = ".wav"
+    suffix = recording_file_suffix(recorder_backend, str(args.record_format))
     with TemporaryDirectory(prefix="recordian-dictate-") as temp_dir:
         audio_path = Path(temp_dir) / f"input{suffix}"
         t0 = time.perf_counter()

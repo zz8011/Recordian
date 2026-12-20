@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from recordian import linux_commit, linux_dictate, linux_notify, runtime_config
+from recordian.hotkey_dictate import build_ptt_hotkey_handlers
 from recordian.lexicon.context import DesktopContext, DesktopContextCache
 from recordian.macos import audio, cli, commit, context, launchagent, menubar, notify, objc_runtime, permissions
 
@@ -90,9 +91,11 @@ class TestAvfoundationCapture:
         assert audio.choose_record_backend("ffmpeg") == "avfoundation"
 
 
-@pytest.mark.skipif(not IS_DARWIN, reason="macOS routing only; Linux behaviour is pinned by test_linux_dictate")
 class TestDarwinBackendRouting:
+    """Pure-Python routing: pinned to darwin by pinning the platform, so it runs on Linux CI too."""
+
     def test_auto_record_backend_routes_to_avfoundation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
         monkeypatch.setattr(linux_dictate, "choose_record_backend", linux_dictate.choose_record_backend)
         monkeypatch.setattr(audio, "list_audio_devices", lambda _: [(0, "mic")])
         monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "authorized")
@@ -101,7 +104,10 @@ class TestDarwinBackendRouting:
         with pytest.raises(RuntimeError, match="pulse"):
             linux_dictate.choose_record_backend("ffmpeg-pulse", "/nonexistent/ffmpeg")
 
-    def test_auto_commit_and_notify_route_to_native_backends(self) -> None:
+    def test_auto_commit_and_notify_route_to_native_backends(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        # osascript is faked so the routing never depends on a local notify-send or osascript.
+        monkeypatch.setattr("recordian.linux_notify.which", lambda _cmd: "/usr/bin/osascript")
         for name in ("auto", "auto-fallback", "macos-pasteboard"):
             assert linux_commit.resolve_committer(name).backend_name == "macos-pasteboard"
         assert linux_commit.resolve_committer("none").backend_name == "none"
@@ -175,14 +181,16 @@ class TestDarwinBackendRouting:
                 record_format="mp3",
             )
 
-    def test_parser_defaults_are_right_option_and_right_command(self) -> None:
+    def test_parser_defaults_are_right_option_and_right_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
         from recordian.arg_parser import build_parser
 
-        args = build_parser().parse_args(["--no-load-config"])
+        args = build_parser().parse_args(["--no-load-command".replace("command", "config")])
         assert (args.hotkey, args.toggle_hotkey, args.record_format) == ("<alt_r>", "<cmd_r>", "wav")
         assert args.record_backend == "auto" and args.commit_backend == "auto"
 
-    def test_config_values_survive_normalization(self) -> None:
+    def test_config_values_survive_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
         config = runtime_config.normalize_runtime_config(
             {"record_backend": "avfoundation", "commit_backend": "macos-pasteboard", "notify_backend": "osascript"}
         )
@@ -191,6 +199,89 @@ class TestDarwinBackendRouting:
             "macos-pasteboard",
             "osascript",
         )
+
+
+class TestPttDaemonRecordPath:
+    """P1-1 regression: the daemon hotkey path (recording_controller) must route the same way as
+    run_dictate_once - avfoundation with an ogg config still records a .wav input with pcm_s16le."""
+
+    @staticmethod
+    def _ptt_args() -> Namespace:
+        return Namespace(
+            cooldown_ms=0,
+            record_backend="avfoundation",
+            commit_backend="stdout",
+            enable_auto_lexicon=False,
+            debug_diagnostics=False,
+            enable_text_refine=False,
+            warmup=False,
+            record_format="ogg",
+            input_device="default",
+            channels=1,
+            sample_rate=16000,
+            wake_use_semantic_gate=False,
+            wake_owner_verify=False,
+            hotword=[],
+            auto_hard_enter=False,
+            enable_streaming_refine=False,
+        )
+
+    def test_avfoundation_with_ogg_config_writes_wav_on_ptt_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr("recordian.recording_controller.ensure_ffmpeg_available", lambda: "/opt/ffmpeg")
+        monkeypatch.setattr("recordian.recording_controller.choose_record_backend", lambda _r, _f: "avfoundation")
+        monkeypatch.setattr("recordian.recording_controller.resolve_committer", lambda _b: SimpleNamespace(backend_name="stdout"))
+        monkeypatch.setattr("recordian.recording_controller.create_provider", lambda _a: SimpleNamespace())
+        monkeypatch.setattr("recordian.recording_controller.get_focused_window_id", lambda: None)
+        monkeypatch.setattr("recordian.recording_controller.start_wake_session_monitor", lambda _c: SimpleNamespace())
+        monkeypatch.setattr("recordian.recording_controller._start_realtime_asr_worker", lambda **_k: None)
+        monkeypatch.setattr("recordian.recording_controller.run_postprocess_pipeline", lambda _c: None)
+
+        captured: dict[str, object] = {}
+
+        class _Proc:
+            stdout = None
+            # runtime typing: production code casts subprocess.Popen[Any] while this fake is in place.
+            __class_getitem__ = classmethod(lambda cls, _item: cls)
+
+            def __init__(self, cmd, **kwargs) -> None:
+                captured["cmd"] = cmd
+
+            def poll(self) -> int:
+                return 0
+
+        monkeypatch.setattr(linux_dictate.subprocess, "Popen", _Proc)
+        monkeypatch.setattr(linux_dictate, "_ACTIVE_PROCESSES", [])
+        monkeypatch.setattr(linux_dictate, "_record_stderr_sink", lambda: None)
+
+        def _record_through_real(**kwargs) -> object:
+            captured["output_path"] = str(kwargs["output_path"])
+            return linux_dictate.start_record_process(**kwargs)
+
+        monkeypatch.setattr("recordian.recording_controller.start_record_process", _record_through_real)
+        monkeypatch.setattr("recordian.recording_controller.stop_record_process", lambda *_a, **_k: None)
+
+        events: list[dict] = []
+        start, _stop, exit_daemon, _stop_event = build_ptt_hotkey_handlers(
+            args=self._ptt_args(),
+            on_result=events.append,
+            on_error=events.append,
+            on_busy=events.append,
+            on_state=events.append,
+            timer_factory=lambda _d, _c: SimpleNamespace(start=lambda: None, cancel=lambda: None),
+        )
+        try:
+            assert start() is True
+        finally:
+            exit_daemon()
+        assert captured["output_path"].endswith(".wav"), captured["output_path"]
+        cmd = list(captured["cmd"])
+        assert "pcm_s16le" in cmd and "libopus" not in cmd
+        assert not any(str(part).endswith(".ogg") for part in cmd), cmd
+        # enable_monitor adds a pipe:1 tail; the real capture target must still be the .wav path.
+        assert cmd.count(captured["output_path"]) == 1, cmd
+        started = [e for e in events if e.get("event") == "recording_started"]
+        assert started and started[0]["record_backend"] == "avfoundation"
 
 
 class TestPasteboardCommit:
