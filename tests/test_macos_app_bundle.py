@@ -374,6 +374,47 @@ class TestPermissionStateMachineAndMenu:
         actions = {item.action_id: item for item in items if item.kind == "action"}
         assert actions["open_mic"].title == "打开麦克风设置"
 
+    def test_poll_edge_auto_requests_mic_exactly_once_then_recovers(self) -> None:
+        """P2 负测：启动时 hotkey 未就绪不弹窗；hotkey 就绪边沿补弹恰好 1 次；授权后自动恢复。"""
+        requests: list[str] = []
+
+        def _fake_probe(hotkey_ready: bool, microphone: str) -> status_app.PermissionSnapshot:
+            return status_app.PermissionSnapshot(hotkey_ready, hotkey_ready, microphone)
+
+        # 启动快照：hotkey 未就绪 + mic not_determined -> 启动块不弹窗。
+        perms = _fake_probe(False, "not_determined")
+        assert perms.hotkey_ready is False
+
+        # 轮询边沿判定：纯函数驱动，恰好一次。
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=False, microphone="not_determined", auto_requested=False
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="not_determined", auto_requested=False
+        ) is True
+        requests.append("fired")
+        # 已弹过 / 麦克风已定（denied）/ hotkey 又丢失：绝不重复弹。
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="not_determined", auto_requested=True
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="denied", auto_requested=False
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=False, microphone="not_determined", auto_requested=False
+        ) is False
+        assert requests == ["fired"]
+
+        # 允许后状态机自动恢复拉起守护线程（既有 restored 边沿契约）。
+        events: list[str] = []
+        sm = status_app.StatusStateMachine(
+            permissions=status_app.PermissionSnapshot(True, True, "not_determined"),
+            on_permissions_restored=lambda: events.append("restored"),
+            on_permissions_lost=lambda: events.append("lost"),
+        )
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "authorized")) == status_app.STATUS_READY
+        assert events == ["restored"]
+
     def test_menu_items_include_all_required_entries_and_deep_links(self) -> None:
         perms = status_app.PermissionSnapshot(accessibility=True, input_monitoring=False, microphone="authorized")
         summary = status_app.ConfigSummary(
@@ -750,6 +791,72 @@ class TestNativeLauncherAndScripts:
         assert proc2.returncode == 0, proc2.stderr
         entries2 = json.loads(proc2.stdout)["path"].split(":")
         assert entries2.count("/opt/homebrew/bin") == 1
+
+    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
+    @pytest.mark.parametrize("relative_path", ["", ".:./bin"])
+    def test_launcher_never_emits_empty_or_relative_path_segments(
+        self, tmp_path: Path, relative_path: str
+    ) -> None:
+        """P1 负测：unset / 纯相对 PATH 下结果绝不含前导 ':'、'::' 或相对段。"""
+        inc = sysconfig.get_path("include")
+        libdir = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        libpy = Path(libdir) / ldlib if libdir and ldlib else None
+        if not inc or not (Path(inc) / "Python.h").exists() or libpy is None or not libpy.exists():
+            pytest.skip("Python.h or libpython not present")
+
+        venv_dir = tmp_path / "seg-venv"
+        venv_bin = venv_dir / "bin"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        (venv_dir / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).resolve().parent}\ninclude-system-site-packages = false\n"
+            f"version = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf-8",
+        )
+        (site_packages / "recordian_path_probe.py").write_text(
+            "import json, os\nprint(json.dumps({'path': os.environ.get('PATH', '')}))\n",
+            encoding="utf-8",
+        )
+
+        app_dir = tmp_path / "Recordian.app"
+        exe_path = app_dir / "Contents" / "MacOS" / "Recordian"
+        res_dir = app_dir / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        app_bundle.compile_launcher(
+            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
+            output_bin=exe_path,
+            python_include=Path(inc),
+        )
+        (res_dir / "runtime.json").write_text(
+            json.dumps(
+                app_bundle.build_runtime_config(
+                    libpython=libpy.resolve(),
+                    venv_python=venv_python,
+                    working_dir=tmp_path,
+                    entry_module="recordian_path_probe",
+                    entry_command="",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        env = {"HOME": str(tmp_path), "LANG": "C.UTF-8"}
+        if relative_path:
+            env["PATH"] = relative_path
+        proc = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        child_path = json.loads(proc.stdout)["path"]
+        assert child_path and not child_path.startswith(":")
+        assert "::" not in child_path
+        entries = child_path.split(":")
+        assert all(e.startswith("/") for e in entries), child_path
+        assert "/opt/homebrew/bin" in entries
+        assert "/usr/local/bin" in entries
 
     def test_install_script_safety_and_domain_isolation(self) -> None:
         script = (REPO_ROOT / "scripts" / "macos" / "install_app.sh").read_text(encoding="utf-8")

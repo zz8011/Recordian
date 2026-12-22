@@ -102,6 +102,13 @@ def mic_permission_blocker(microphone: str) -> str:
     }.get(microphone, "")
 
 
+def should_auto_request_mic(*, hotkey_ready: bool, microphone: str, auto_requested: bool) -> bool:
+    """Auto-prompt predicate for the poll loop: fire exactly once when hotkey permissions
+    become ready while the microphone decision is still pending (startup may have skipped
+    the prompt because hotkey permissions were not yet granted)."""
+    return bool(hotkey_ready) and not auto_requested and microphone == "not_determined"
+
+
 @dataclass(frozen=True, slots=True)
 class ConfigSummary:
     hotkey: str = "<alt_r>"
@@ -484,7 +491,7 @@ def _run_appkit_loop(
         controller.stop()
         _schedule_refresh()
 
-    def _request_mic_permission() -> None:
+    def _request_mic_permission() -> bool:
         """Trigger the native prompt once; completion lands on a background queue, so
         hop back to the main thread before touching UI or the daemon controller."""
 
@@ -493,7 +500,11 @@ def _run_appkit_loop(
             if delegate is not None:
                 delegate.performSelectorOnMainThread_withObject_waitUntilDone_("pollTimer:", None, False)
 
-        permissions.request_microphone_permission(_on_result)
+        return permissions.request_microphone_permission(_on_result)
+
+    # 一次性自动弹窗标记：启动时 hotkey 未就绪会跳过首次弹窗，必须在 hotkey_ready
+    # 变为 True 且麦克风仍 not_determined 的轮询边沿上补弹一次（防重复连弹）。
+    mic_auto_requested = False
 
     initial_perms = probe_permissions()
     state_machine = StatusStateMachine(
@@ -565,10 +576,18 @@ def _run_appkit_loop(
                 menu.addItem_(item)
 
         def pollTimer_(self, _timer: Any) -> None:
+            nonlocal mic_auto_requested
             if shutdown_requested:
                 self.shutdownFromSignal_(None)
                 return
-            state_machine.update_permissions(probe_permissions())
+            perms = probe_permissions()
+            state_machine.update_permissions(perms)
+            if should_auto_request_mic(
+                hotkey_ready=perms.hotkey_ready,
+                microphone=perms.microphone,
+                auto_requested=mic_auto_requested,
+            ) and _request_mic_permission():
+                mic_auto_requested = True
             self.refreshUI_(None)
 
         def menuWillOpen_(self, _menu: Any) -> None:
@@ -627,7 +646,8 @@ def _run_appkit_loop(
     if initial_perms.hotkey_ready and initial_perms.microphone == "not_determined":
         # macOS 麦克风列表不支持拖入 App：必须由 App 主动弹一次原生授权框，
         # 用户点「允许」后 pollTimer 检测到 authorized 再自动拉起守护线程。
-        _request_mic_permission()
+        if _request_mic_permission():
+            mic_auto_requested = True
     if initial_perms.recording_ready:
         controller.start()
 

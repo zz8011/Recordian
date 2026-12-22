@@ -305,11 +305,15 @@ static void ensure_homebrew_path(void) {
             if (present) {
                 continue;
             }
-            if (used + 1 + dlen >= sizeof(merged)) {
+            /* Never emit a leading ':' (empty first segment == current directory) or '::'. */
+            size_t sep = used > 0 ? 1 : 0;
+            if (used + sep + dlen >= sizeof(merged)) {
                 overflow = 1;
                 break;
             }
-            merged[used++] = ':';
+            if (sep) {
+                merged[used++] = ':';
+            }
             memcpy(merged + used, dir, dlen);
             used += dlen;
         }
