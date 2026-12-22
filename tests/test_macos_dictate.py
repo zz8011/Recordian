@@ -855,6 +855,16 @@ class TestFfmpegResolutionMinimalPath:
 class TestMicrophonePermissionRequest:
     """主动 requestAccessForMediaType：非 macOS / 防重入 / 回调状态映射。"""
 
+    @pytest.fixture(autouse=True)
+    def _reset_mic_in_flight_guard(self):
+        with permissions._mic_request_lock:
+            permissions._mic_request_in_flight = False
+        try:
+            yield
+        finally:
+            with permissions._mic_request_lock:
+                permissions._mic_request_in_flight = False
+
     def test_non_darwin_returns_false_without_crash(self) -> None:
         if sys.platform == "darwin":
             pytest.skip("negative test targets non-macOS CI")

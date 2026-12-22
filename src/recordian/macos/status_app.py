@@ -20,7 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from ..config import ConfigManager
-from . import permissions
+from ..recommended_profile import DICTATION_BUSY_STATUSES
+from ..tray_menu import (
+    backend_toggle_label,
+    list_tray_refine_presets,
+    preset_display_label,
+    preset_menu_parent_label,
+    status_summary_label,
+)
+from . import commit, overlay, permissions, sound
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +80,10 @@ STATUS_ICON_KEYS: dict[str, str] = {
 
 DEFAULT_CONFIG_PATH = Path("~/.config/recordian/hotkey.json")
 DEFAULT_LOG_PATH = Path("~/Library/Logs/recordian-macos.log")
+DEFAULT_AUTO_LEXICON_DB_PATH = "~/.config/recordian/auto_lexicon.db"
 
 _SENSITIVE_QUERY_KEYS = ("key", "token", "secret", "password", "auth", "signature", "sig")
+_MAC_BUSY_STATUSES: frozenset[str] = DICTATION_BUSY_STATUSES | frozenset({STATUS_RECORDING, STATUS_TRANSCRIBING})
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +101,11 @@ class PermissionSnapshot:
     def recording_ready(self) -> bool:
         """Fail closed: hotkey tap plus microphone authorization; never run ffmpeg before it."""
         return self.hotkey_ready and self.microphone == "authorized"
+
+
+def is_dictation_busy(status: str) -> bool:
+    """True while live recording or recognition is active (must not reload daemon)."""
+    return str(status or "") in _MAC_BUSY_STATUSES
 
 
 def mic_permission_blocker(microphone: str) -> str:
@@ -131,17 +146,31 @@ def run_mic_permission_prompt(*, microphone: str, request: Callable[[], str]) ->
 class ConfigSummary:
     hotkey: str = "<alt_r>"
     toggle_hotkey: str = "<cmd_r>"
+    trigger_mode: str = "ptt"
     asr_provider: str = ""
     asr_endpoint: str = ""
+    enable_text_refine: bool = False
+    refine_preset: str = "default"
+    enable_streaming_commit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class MenuItemSpec:
-    kind: str  # "info" | "action" | "separator"
+    kind: str  # "info" | "action" | "separator" | "submenu"
     title: str = ""
     action_id: str = ""
     enabled: bool = True
     url: str = ""
+    checked: bool = False
+    represented: str = ""
+    children: tuple[MenuItemSpec, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _HeadlineState:
+    status: str
+    backend_running: bool
+    detail: str = ""
 
 
 def probe_permissions() -> PermissionSnapshot:
@@ -165,7 +194,6 @@ def sanitize_endpoint_url(endpoint: str) -> str:
     if not parts.scheme or not parts.netloc:
         return raw.split("?", 1)[0]
 
-    # Strip embedded userinfo while preserving host and port.
     host = parts.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -196,9 +224,62 @@ def load_config_summary(config_path: Path | str = DEFAULT_CONFIG_PATH) -> Config
     return ConfigSummary(
         hotkey=str(payload.get("hotkey") or "<alt_r>"),
         toggle_hotkey=str(payload.get("toggle_hotkey") or ""),
+        trigger_mode=str(payload.get("trigger_mode") or "ptt"),
         asr_provider=str(payload.get("asr_provider") or ""),
         asr_endpoint=sanitize_endpoint_url(str(payload.get("asr_endpoint") or "")),
+        enable_text_refine=bool(payload.get("enable_text_refine", False)),
+        refine_preset=str(payload.get("refine_preset") or "default").strip() or "default",
+        enable_streaming_commit=bool(payload.get("enable_streaming_commit", False)),
     )
+
+
+def patch_config_atomic(config_path: Path | str, updates: dict[str, object]) -> dict[str, Any]:
+    """Atomically patch *updates* into ``hotkey.json`` while preserving all other fields."""
+    target = Path(config_path).expanduser()
+    current = ConfigManager.load(target)
+    if not isinstance(current, dict):
+        current = {}
+    merged = dict(current)
+    merged.update(updates)
+    ConfigManager.save(target, merged)
+    return merged
+
+
+def confirm_last_text_lexicon_and_gold(config_path: Path | str, text: str) -> tuple[int, str]:
+    """Record *text* as ``user_confirmed`` in auto-lexicon and gold-mark matching eval sample.
+
+    Mirrors ``tray_app.TrayApp.confirm_last_text_lexicon`` without importing tkinter/GTK.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return 0, "empty"
+    config = ConfigManager.load(Path(config_path).expanduser())
+    if not isinstance(config, dict):
+        config = {}
+
+    learned = 0
+    try:
+        from ..auto_lexicon import AutoLexicon
+
+        db_raw = str(config.get("auto_lexicon_db", DEFAULT_AUTO_LEXICON_DB_PATH)).strip()
+        lexicon = AutoLexicon(db_path=Path(db_raw or DEFAULT_AUTO_LEXICON_DB_PATH).expanduser())
+        try:
+            learned = lexicon.observe_accepted(cleaned, source="user_confirmed")
+        finally:
+            lexicon.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("记入词库失败: %s", type(exc).__name__)
+
+    gold_outcome = "skipped"
+    try:
+        from ..eval_capture import mark_eval_sample_gold, resolve_eval_capture_dir
+
+        capture_dir = resolve_eval_capture_dir(config.get("capture_eval_samples_path", ""))
+        gold_outcome = mark_eval_sample_gold(output_dir=capture_dir, final_text=cleaned)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("标金标失败: %s", type(exc).__name__)
+
+    return learned, gold_outcome
 
 
 def format_permission_detail(snapshot: PermissionSnapshot) -> str:
@@ -215,6 +296,35 @@ def format_permission_detail(snapshot: PermissionSnapshot) -> str:
     return f"辅助功能 {ax_mark} · 输入监控 {im_mark} · 麦克风 {mic_mark}"
 
 
+def _format_status_headline(
+    *,
+    status: str,
+    perms: PermissionSnapshot,
+    summary: ConfigSummary,
+    backend_running: bool | None = None,
+) -> str:
+    """Same headline口径 as Omarchy ``tray_menu.status_summary_label``."""
+    if not perms.recording_ready or status == STATUS_PERMISSION_NEEDED:
+        return STATUS_LABELS[STATUS_PERMISSION_NEEDED]
+    running = (status != STATUS_STOPPED) if backend_running is None else bool(backend_running)
+    tray_status = {
+        STATUS_READY: "idle",
+        STATUS_RECORDING: "recording",
+        STATUS_TRANSCRIBING: "processing",
+        STATUS_ERROR: "error",
+        STATUS_STOPPED: "stopped",
+    }.get(status, "idle")
+    headline = status_summary_label(
+        _HeadlineState(status=tray_status, backend_running=running, detail="Stopped" if status == STATUS_STOPPED else ""),
+        {"trigger_mode": summary.trigger_mode, "hotkey": summary.hotkey},
+    )
+    if status == STATUS_ERROR:
+        return "异常 (Error)"
+    if status == STATUS_STOPPED and headline.startswith("已停止"):
+        return headline
+    return headline
+
+
 @dataclass
 class StatusStateMachine:
     """Thread-safe UI + TCC permission recovery state machine."""
@@ -222,6 +332,7 @@ class StatusStateMachine:
     permissions: PermissionSnapshot
     status: str = field(init=False)
     last_error: str = field(default="", init=False)
+    last_text: str = field(default="", init=False)
     on_permissions_restored: Callable[[], None] | None = None
     on_permissions_lost: Callable[[], None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -249,9 +360,17 @@ class StatusStateMachine:
             callback()
         return current
 
-    def handle_daemon_event(self, event_name: str, *, error: str = "") -> str:
+    def handle_daemon_event(
+        self,
+        event_name: str,
+        *,
+        error: str = "",
+        text: str | None = None,
+    ) -> str:
         """Map dictation daemon lifecycle events without masking error/stopped as ready."""
         with self._lock:
+            if text is not None and text.strip():
+                self.last_text = text.strip()
             if not self.permissions.recording_ready:
                 # Fail closed: never claim ready/recording/transcribing without
                 # both TCC grants AND microphone authorization.
@@ -285,40 +404,32 @@ class StatusStateMachine:
         with self._lock:
             return self.status, self.permissions, self.last_error
 
+    def snapshot_full(self) -> tuple[str, PermissionSnapshot, str, str]:
+        with self._lock:
+            return self.status, self.permissions, self.last_error, self.last_text
 
-def build_menu_items(
+
+def _build_diagnostics_submenu(
     *,
-    status: str,
     perms: PermissionSnapshot,
     summary: ConfigSummary,
-    error_detail: str = "",
-) -> list[MenuItemSpec]:
-    """Build declarative menu entries for rendering into AppKit ``NSMenu``."""
-    label = STATUS_LABELS.get(status, STATUS_LABELS[STATUS_PERMISSION_NEEDED])
-    perm_detail = format_permission_detail(perms)
-    items: list[MenuItemSpec] = [
-        MenuItemSpec(kind="info", title=f"状态：{label}", enabled=False),
+) -> MenuItemSpec:
+    children: list[MenuItemSpec] = [
+        MenuItemSpec(kind="info", title=format_permission_detail(perms), enabled=False),
     ]
-    if status == STATUS_ERROR and error_detail.strip():
-        reason = error_detail.strip()
-        if len(reason) > 80:
-            reason = reason[:77] + "..."
-        items.append(MenuItemSpec(kind="info", title=f"原因：{reason}", enabled=False))
-    items.append(MenuItemSpec(kind="info", title=perm_detail, enabled=False))
     mic_blocker = mic_permission_blocker(perms.microphone)
     if mic_blocker:
-        items.append(MenuItemSpec(kind="info", title=mic_blocker, enabled=False))
+        children.append(MenuItemSpec(kind="info", title=mic_blocker, enabled=False))
     hotkey_line = f"热键：{summary.hotkey}"
     if summary.toggle_hotkey:
         hotkey_line += f" / 切换：{summary.toggle_hotkey}"
-    items.append(MenuItemSpec(kind="info", title=hotkey_line, enabled=False))
+    children.append(MenuItemSpec(kind="info", title=hotkey_line, enabled=False))
     if summary.asr_endpoint:
         provider_suffix = f" ({summary.asr_provider})" if summary.asr_provider else ""
-        items.append(MenuItemSpec(kind="info", title=f"ASR：{summary.asr_endpoint}{provider_suffix}", enabled=False))
+        children.append(MenuItemSpec(kind="info", title=f"ASR：{summary.asr_endpoint}{provider_suffix}", enabled=False))
     elif summary.asr_provider:
-        items.append(MenuItemSpec(kind="info", title=f"ASR：{summary.asr_provider}", enabled=False))
-
-    items.extend(
+        children.append(MenuItemSpec(kind="info", title=f"ASR：{summary.asr_provider}", enabled=False))
+    children.extend(
         [
             MenuItemSpec(kind="separator"),
             MenuItemSpec(
@@ -343,8 +454,139 @@ def build_menu_items(
             MenuItemSpec(kind="separator"),
             MenuItemSpec(kind="action", title="查看运行日志", action_id="open_logs"),
             MenuItemSpec(kind="action", title="重载服务", action_id="reload"),
+        ]
+    )
+    return MenuItemSpec(kind="submenu", title="权限与诊断", enabled=True, children=tuple(children))
+
+
+def build_menu_items(
+    *,
+    status: str,
+    perms: PermissionSnapshot,
+    summary: ConfigSummary,
+    error_detail: str = "",
+    last_text: str = "",
+    backend_running: bool | None = None,
+    presets: list[str] | None = None,
+) -> list[MenuItemSpec]:
+    """Build declarative menu entries matching Omarchy ``tray_menu.py:135-245`` 1:1.
+
+    Permission alerts are promoted to the very top ONLY when ``not perms.recording_ready``;
+    when ready, all macOS-specific permission/diagnostic items stay neatly inside the
+    ``权限与诊断`` submenu so the top-level menu mirrors Omarchy cleanly.
+    """
+    running = (status not in {STATUS_STOPPED, STATUS_PERMISSION_NEEDED}) if backend_running is None else bool(backend_running)
+    has_last_text = bool(str(last_text or "").strip())
+    items: list[MenuItemSpec] = []
+
+    # Top-level permission banner ONLY when missing required permissions.
+    if not perms.recording_ready:
+        items.append(MenuItemSpec(kind="info", title="⚠ 缺少必要权限：听写暂未就绪", enabled=False))
+        mic_blocker = mic_permission_blocker(perms.microphone)
+        if mic_blocker:
+            items.append(MenuItemSpec(kind="info", title=mic_blocker, enabled=False))
+        if not perms.accessibility:
+            items.append(
+                MenuItemSpec(
+                    kind="action",
+                    title="打开辅助功能设置",
+                    action_id="open_accessibility",
+                    url=permissions.PRIVACY_SETTINGS_URLS["accessibility"],
+                )
+            )
+        if not perms.input_monitoring:
+            items.append(
+                MenuItemSpec(
+                    kind="action",
+                    title="打开输入监控设置",
+                    action_id="open_input",
+                    url=permissions.PRIVACY_SETTINGS_URLS["input"],
+                )
+            )
+        if perms.microphone != "authorized":
+            items.append(
+                MenuItemSpec(
+                    kind="action",
+                    title="请求麦克风权限" if perms.microphone == "not_determined" else "打开麦克风设置",
+                    action_id="open_mic",
+                    url=permissions.PRIVACY_SETTINGS_URLS["mic"],
+                )
+            )
+        items.append(MenuItemSpec(kind="separator"))
+
+    # Status summary row (same口径 as Omarchy status_summary_label).
+    headline = _format_status_headline(
+        status=status,
+        perms=perms,
+        summary=summary,
+        backend_running=running,
+    )
+    items.append(MenuItemSpec(kind="info", title=headline, enabled=False))
+    if status == STATUS_ERROR and error_detail.strip():
+        reason = error_detail.strip()
+        if len(reason) > 80:
+            reason = reason[:77] + "..."
+        items.append(MenuItemSpec(kind="info", title=f"原因：{reason}", enabled=False))
+
+    items.extend(
+        [
             MenuItemSpec(kind="separator"),
-            MenuItemSpec(kind="action", title="退出 Recordian", action_id="quit"),
+            MenuItemSpec(
+                kind="action",
+                title=backend_toggle_label(running),
+                action_id="toggle_backend",
+                enabled=perms.recording_ready or running,
+            ),
+            MenuItemSpec(kind="action", title="设置...", action_id="open_settings"),
+            MenuItemSpec(
+                kind="action",
+                title="复制上次文字",
+                action_id="copy_last_text",
+                enabled=has_last_text,
+            ),
+            MenuItemSpec(
+                kind="action",
+                title="确认上次文字（记入词库＋标金标）",
+                action_id="confirm_last_text",
+                enabled=has_last_text,
+            ),
+            MenuItemSpec(kind="separator"),
+            MenuItemSpec(
+                kind="action",
+                title="文字润色",
+                action_id="toggle_text_refine",
+                checked=bool(summary.enable_text_refine),
+            ),
+        ]
+    )
+
+    preset_list = list(presets) if presets is not None else list_tray_refine_presets()
+    current_preset = str(summary.refine_preset or "default").strip() or "default"
+    preset_children = tuple(
+        MenuItemSpec(
+            kind="action",
+            title=preset_display_label(preset),
+            action_id="select_preset",
+            enabled=bool(summary.enable_text_refine),
+            checked=(preset == current_preset),
+            represented=preset,
+        )
+        for preset in preset_list
+    )
+    items.append(
+        MenuItemSpec(
+            kind="submenu",
+            title=preset_menu_parent_label(current_preset),
+            enabled=bool(summary.enable_text_refine),
+            children=preset_children,
+        )
+    )
+
+    items.extend(
+        [
+            MenuItemSpec(kind="separator"),
+            _build_diagnostics_submenu(perms=perms, summary=summary),
+            MenuItemSpec(kind="action", title="退出", action_id="quit"),
         ]
     )
     return items
@@ -441,12 +683,39 @@ def open_log_file(log_path: Path | None = None) -> bool:
         return False
 
 
+def open_settings_file(config_path: Path | None = None) -> bool:
+    """Open ``~/.config/recordian/hotkey.json`` for editing without clobbering existing fields."""
+    target = (config_path or DEFAULT_CONFIG_PATH).expanduser()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            ConfigManager.save(target, {})
+        return subprocess.run(["open", "-t", str(target)], check=False).returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _bundle_icons_dir() -> Path | None:
     bundle = os.environ.get("RECORDIAN_APP_BUNDLE", "")
     if bundle:
         candidate = Path(bundle) / "Contents" / "Resources" / "icons"
         if candidate.is_dir():
             return candidate
+    return None
+
+
+def _extract_event_text(event_name: str, payload: dict[str, object]) -> str | None:
+    if event_name == "result":
+        result = payload.get("result")
+        if isinstance(result, dict):
+            text = str(result.get("text", "") or "").strip()
+            return text or None
+    elif event_name in {"realtime_asr_partial", "stream_partial"}:
+        text = str(payload.get("text", "") or "").strip()
+        return text or None
+    elif event_name == "refine_stream_chunk":
+        text = str(payload.get("accumulated", "") or "").strip()
+        return text or None
     return None
 
 
@@ -469,6 +738,58 @@ class MenuDelegateHandle:
     request_shutdown: Callable[[], None]
     request_mic_permission: Callable[[], str]
     maybe_auto_request_mic: Callable[[PermissionSnapshot], None]
+    is_reload_pending: Callable[[], bool]
+
+
+def _render_menu_specs(
+    *,
+    AppKit: Any,
+    menu: Any,
+    specs: list[MenuItemSpec] | tuple[MenuItemSpec, ...],
+    target: Any,
+    action_map: dict[str, str],
+) -> None:
+    on_state = int(getattr(AppKit, "NSControlStateValueOn", 1))
+    off_state = int(getattr(AppKit, "NSControlStateValueOff", 0))
+    for spec in specs:
+        if spec.kind == "separator":
+            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+            continue
+        if spec.kind == "submenu":
+            parent_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(spec.title, None, "")
+            submenu = AppKit.NSMenu.alloc().init()
+            _render_menu_specs(
+                AppKit=AppKit,
+                menu=submenu,
+                specs=spec.children,
+                target=target,
+                action_map=action_map,
+            )
+            parent_item.setSubmenu_(submenu)
+            parent_item.setEnabled_(spec.enabled)
+            menu.addItem_(parent_item)
+            continue
+        item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            spec.title,
+            action_map.get(spec.action_id, None) if spec.kind == "action" else None,
+            "",
+        )
+        if spec.kind == "action":
+            item.setTarget_(target)
+            if spec.checked:
+                set_state = getattr(item, "setState_", None)
+                if callable(set_state):
+                    set_state(on_state)
+            else:
+                set_state = getattr(item, "setState_", None)
+                if callable(set_state):
+                    set_state(off_state)
+            if spec.represented:
+                set_rep = getattr(item, "setRepresentedObject_", None)
+                if callable(set_rep):
+                    set_rep(spec.represented)
+        item.setEnabled_(spec.enabled)
+        menu.addItem_(item)
 
 
 def create_menu_delegate(
@@ -481,40 +802,100 @@ def create_menu_delegate(
     config_path: Path,
     log_path: Path,
     app: Any,
+    overlay_hud: Any | None = None,
+    sound_player: Any | None = None,
 ) -> MenuDelegateHandle:
     """Build the PyObjC ``NSStatusItem`` menu delegate.
 
     The delegate class must subclass the *injected* ``Foundation.NSObject`` (PyObjC in
     production, a stub in tests), so it is defined here rather than at module top level.
     All behavior is driven through this factory to keep Linux CI able to exercise
-    ``pollTimer_`` / ``openMic_`` directly (kills poll/menu wiring mutants).
+    ``pollTimer_`` / ``openMic_`` / config toggles / busy guards directly.
     """
     AppKit: Any = appkit.appkit
     Foundation: Any = appkit.foundation
     objc: Any = appkit.objc
 
+    hud = overlay_hud if overlay_hud is not None else overlay.NoOpOverlay()
+    player = sound_player if sound_player is not None else sound.SoundPlayer(appkit=AppKit)
+
     delegate_ref: dict[str, Any] = {}
     shutdown_requested = False
-    # 一次性自动弹窗标记：启动时 hotkey 未就绪会跳过首次弹窗，必须在 hotkey_ready
-    # 变为 True 且麦克风仍 not_determined 的轮询边沿上补弹一次（防重复连弹）。
     mic_auto_requested = False
+    pending_reload = False
+    off_cue_armed = False
 
     def _schedule_refresh() -> None:
         delegate = delegate_ref.get("delegate")
         if delegate is not None:
             delegate.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUI:", None, False)
 
+    def _play_cue(cue: str) -> None:
+        try:
+            cfg = ConfigManager.load(config_path)
+            if not isinstance(cfg, dict):
+                cfg = {}
+            key = "sound_on_path" if cue == "on" else "sound_off_path"
+            custom = str(cfg.get(key, "") or "").strip() or None
+            legacy = str(cfg.get("wake_beep_path", "") or "").strip() or None
+            player.play(cue, custom_path=custom, legacy_beep_path=legacy)
+        except Exception:  # noqa: BLE001 - sound cue must never break dictation
+            pass
+
+    def _apply_config_update(updates: dict[str, object]) -> str:
+        """Atomically persist *updates* and reload safely — NEVER reload while dictating."""
+        nonlocal pending_reload
+        patch_config_atomic(config_path, updates)
+        current_status, current_perms = state_machine.snapshot()
+        if is_dictation_busy(current_status):
+            pending_reload = True
+            logger.info("听写进行中，已延后配置重载：%s", sorted(updates))
+            return "deferred"
+        if not current_perms.recording_ready:
+            return "saved"
+        if controller.is_running():
+            controller.reload(permissions_granted=True)
+            pending_reload = False
+            return "reloaded"
+        pending_reload = False
+        return "saved"
+
+    def _flush_pending_reload() -> None:
+        nonlocal pending_reload
+        if not pending_reload:
+            return
+        current_status, current_perms = state_machine.snapshot()
+        if is_dictation_busy(current_status):
+            return
+        pending_reload = False
+        if current_perms.recording_ready and controller.is_running():
+            logger.info("听写已结束，执行延后的配置重载")
+            controller.reload(permissions_granted=True)
+
     def _on_daemon_event(payload: dict[str, object]) -> None:
+        nonlocal off_cue_armed
         event_name = str(payload.get("event", ""))
-        if event_name:
-            error_msg = str(payload.get("error", "")) if event_name == "error" else ""
-            state_machine.handle_daemon_event(event_name, error=error_msg)
-            _schedule_refresh()
+        if not event_name:
+            return
+        hud.apply_daemon_event(event_name, payload)
+        if event_name == "recording_started":
+            off_cue_armed = True
+            _play_cue("on")
+        elif event_name == "processing_started" and off_cue_armed:
+            off_cue_armed = False
+            _play_cue("off")
+        elif event_name in {"error", "stopped"}:
+            off_cue_armed = False
+        if event_name == "audio_level":
+            return
+        error_msg = str(payload.get("error", "")) if event_name == "error" else ""
+        text = _extract_event_text(event_name, payload)
+        state_machine.handle_daemon_event(event_name, error=error_msg, text=text)
+        if event_name in {"ready", "result", "stopped"}:
+            _flush_pending_reload()
+        _schedule_refresh()
 
     def _request_mic_permission() -> str:
-        """Trigger the native prompt once; completion lands on a background queue, so
-        hop back to the main thread before touching UI or the daemon controller."""
-
         def _on_result(_status: str) -> None:
             _schedule_refresh()
 
@@ -530,7 +911,7 @@ def create_menu_delegate(
             return self
 
         def refreshUI_(self, _sender: Any) -> None:
-            current_status, current_perms, error_detail = state_machine.snapshot_with_error()
+            current_status, current_perms, error_detail, last_text = state_machine.snapshot_full()
             button = status_item.button()
             if button is not None:
                 badge = STATUS_BADGES.get(current_status, "●")
@@ -556,6 +937,12 @@ def create_menu_delegate(
 
             summary = load_config_summary(config_path)
             action_map = {
+                "toggle_backend": "toggleBackend:",
+                "open_settings": "openSettings:",
+                "copy_last_text": "copyLastText:",
+                "confirm_last_text": "confirmLastText:",
+                "toggle_text_refine": "toggleTextRefine:",
+                "select_preset": "selectPreset:",
                 "open_accessibility": "openAccessibility:",
                 "open_input": "openInput:",
                 "open_mic": "openMic:",
@@ -563,24 +950,21 @@ def create_menu_delegate(
                 "reload": "reloadService:",
                 "quit": "quitApp:",
             }
-            for spec in build_menu_items(
+            specs = build_menu_items(
                 status=current_status,
                 perms=current_perms,
                 summary=summary,
                 error_detail=error_detail,
-            ):
-                if spec.kind == "separator":
-                    menu.addItem_(AppKit.NSMenuItem.separatorItem())
-                    continue
-                item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    spec.title,
-                    action_map.get(spec.action_id, None) if spec.kind == "action" else None,
-                    "",
-                )
-                if spec.kind == "action":
-                    item.setTarget_(self)
-                item.setEnabled_(spec.enabled)
-                menu.addItem_(item)
+                last_text=last_text,
+                backend_running=controller.is_running(),
+            )
+            _render_menu_specs(
+                AppKit=AppKit,
+                menu=menu,
+                specs=specs,
+                target=self,
+                action_map=action_map,
+            )
 
         def pollTimer_(self, _timer: Any) -> None:
             nonlocal mic_auto_requested
@@ -597,15 +981,60 @@ def create_menu_delegate(
                 outcome = _request_mic_permission()
                 mic_auto_requested = True
                 if outcome == permissions.MIC_REQUEST_UNAVAILABLE:
-                    # 不可用/失败（非 in-flight）：标记本会话不再自动重试，杜绝每 2s 空转刷屏。
                     logger.warning(
                         "麦克风授权弹窗不可用（可能缺少 pyobjc-framework-AVFoundation）："
                         "已停止自动重试，请安装 .[macos] 依赖或从菜单打开系统设置"
                     )
+            _flush_pending_reload()
             self.refreshUI_(None)
 
         def menuWillOpen_(self, _menu: Any) -> None:
             state_machine.update_permissions(probe_permissions())
+            self.refreshUI_(None)
+
+        def toggleBackend_(self, _sender: Any) -> None:
+            if controller.is_running():
+                controller.stop()
+                state_machine.handle_daemon_event("stopped")
+            else:
+                perms = probe_permissions()
+                state_machine.update_permissions(perms)
+                if perms.recording_ready:
+                    controller.start()
+            self.refreshUI_(None)
+
+        def openSettings_(self, _sender: Any) -> None:
+            open_settings_file(config_path)
+
+        def copyLastText_(self, _sender: Any) -> None:
+            _status, _perms, _err, last_text = state_machine.snapshot_full()
+            if not last_text:
+                return
+            try:
+                commit.write_clipboard_text(last_text)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("复制上次文字失败：%s", exc)
+
+        def confirmLastText_(self, _sender: Any) -> None:
+            _status, _perms, _err, last_text = state_machine.snapshot_full()
+            if not last_text:
+                return
+            confirm_last_text_lexicon_and_gold(config_path, last_text)
+
+        def toggleTextRefine_(self, _sender: Any) -> None:
+            summary = load_config_summary(config_path)
+            _apply_config_update({"enable_text_refine": not summary.enable_text_refine})
+            self.refreshUI_(None)
+
+        def selectPreset_(self, sender: Any) -> None:
+            summary = load_config_summary(config_path)
+            if not summary.enable_text_refine:
+                return
+            rep_fn = getattr(sender, "representedObject", None)
+            chosen = str(rep_fn() if callable(rep_fn) else "").strip()
+            if not chosen:
+                return
+            _apply_config_update({"refine_preset": chosen})
             self.refreshUI_(None)
 
         def openAccessibility_(self, _sender: Any) -> None:
@@ -628,13 +1057,19 @@ def create_menu_delegate(
             self.refreshUI_(None)
 
         def quitApp_(self, _sender: Any) -> None:
+            hud.close()
+            player.close()
             controller.stop()
             app.terminate_(None)
 
         def applicationWillTerminate_(self, _notification: Any) -> None:
+            hud.close()
+            player.close()
             controller.stop()
 
         def shutdownFromSignal_(self, _sender: Any) -> None:
+            hud.close()
+            player.close()
             controller.stop()
             app.terminate_(None)
 
@@ -648,9 +1083,6 @@ def create_menu_delegate(
         shutdown_requested = True
 
     def maybe_auto_request_mic(perms: PermissionSnapshot) -> None:
-        """Startup-time auto prompt: macOS 麦克风列表不支持拖入 App，必须由 App 主动弹
-        一次原生授权框；用户点「允许」后 pollTimer 检测到 authorized 再自动拉起守护线程。
-        任何结果都只吃一次（in-flight / unavailable 也标记），unavailable 额外告警一次。"""
         nonlocal mic_auto_requested
         if mic_auto_requested or not perms.hotkey_ready or perms.microphone != "not_determined":
             return
@@ -669,6 +1101,7 @@ def create_menu_delegate(
         request_shutdown=request_shutdown,
         request_mic_permission=_request_mic_permission,
         maybe_auto_request_mic=maybe_auto_request_mic,
+        is_reload_pending=lambda: pending_reload,
     )
 
 
@@ -699,6 +1132,9 @@ def _run_appkit_loop(
 
     status_bar = AppKit.NSStatusBar.systemStatusBar()
     status_item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+
+    overlay_hud = overlay.build_default_overlay(appkit=AppKit, foundation=Foundation, objc=objc)
+    sound_player = sound.SoundPlayer(appkit=AppKit)
 
     handle_cell: dict[str, MenuDelegateHandle] = {}
 
@@ -741,6 +1177,8 @@ def _run_appkit_loop(
         config_path=config_path,
         log_path=log_path,
         app=app,
+        overlay_hud=overlay_hud,
+        sound_player=sound_player,
     )
     handle_cell["handle"] = handle
     delegate = handle.delegate
@@ -766,6 +1204,8 @@ def _run_appkit_loop(
         app.run()
     finally:
         timer.invalidate()
+        overlay_hud.close()
+        sound_player.close()
         controller.stop()
     return 0
 

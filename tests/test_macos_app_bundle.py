@@ -166,6 +166,7 @@ class TestPermissionStateMachineAndMenu:
     def test_error_and_stopped_menu_rendering(self) -> None:
         perms = status_app.PermissionSnapshot(accessibility=True, input_monitoring=True, microphone="authorized")
         summary = status_app.ConfigSummary(hotkey="<alt_r>", toggle_hotkey="<cmd_r>")
+        assert "error" in str(status_app.STATUS_LABELS[status_app.STATUS_ERROR]).lower() or "异常" in status_app.STATUS_LABELS[status_app.STATUS_ERROR]
         err_items = status_app.build_menu_items(
             status=status_app.STATUS_ERROR,
             perms=perms,
@@ -266,7 +267,7 @@ class TestPermissionStateMachineAndMenu:
         class _FakeItem(_FakeMenu):
             separatorItem = staticmethod(lambda: _FakeItem())
             initWithTitle_action_keyEquivalent_ = lambda self, *_a: self  # noqa: E731
-            setTarget_ = setEnabled_ = lambda self, *_a: None  # noqa: E731
+            setTarget_ = setEnabled_ = setSubmenu_ = setState_ = setRepresentedObject_ = lambda self, *_a: None  # noqa: E731
 
         def _fake_super_init(obj: object) -> object:
             events.append("objc.super.init")
@@ -371,9 +372,15 @@ class TestPermissionStateMachineAndMenu:
     def test_mic_authorized_menu_has_no_blocker(self) -> None:
         perms = status_app.PermissionSnapshot(True, True, "authorized")
         items = status_app.build_menu_items(status=status_app.STATUS_READY, perms=perms, summary=status_app.ConfigSummary())
+        flat: list[status_app.MenuItemSpec] = []
+        for item in items:
+            flat.append(item)
+            flat.extend(item.children)
         assert status_app.mic_permission_blocker("authorized") == ""
-        assert not any("待授权麦克风" in item.title or "麦克风权限被拒绝" in item.title for item in items)
-        actions = {item.action_id: item for item in items if item.kind == "action"}
+        assert not any("待授权麦克风" in item.title or "麦克风权限被拒绝" in item.title for item in flat)
+        # Top-level stays clean when ready; permission links live inside 权限与诊断 submenu.
+        assert not any(item.action_id == "open_mic" for item in items)
+        actions = {item.action_id: item for item in flat if item.kind == "action"}
         assert actions["open_mic"].title == "打开麦克风设置"
 
     def test_poll_edge_auto_requests_mic_exactly_once_then_recovers(self) -> None:
@@ -667,21 +674,28 @@ class TestMenuDelegateRealDrive:
             asr_endpoint="http://127.0.0.1:42100/v1/audio/transcriptions",
         )
         items = status_app.build_menu_items(status=status_app.STATUS_PERMISSION_NEEDED, perms=perms, summary=summary)
-        info_items = [item for item in items if item.kind == "info"]
-        assert all(not item.enabled for item in info_items)
-        assert "缺少权限" in info_items[0].title
-        assert "辅助功能 ✓" in info_items[1].title and "输入监控 ✗" in info_items[1].title
-        assert "<alt_r>" in info_items[2].title and "<cmd_r>" in info_items[2].title
-        assert "http://127.0.0.1:42100/v1/audio/transcriptions" in info_items[3].title
+        # Missing permission promotes alert banner + missing action to the top level.
+        top_info = [item for item in items if item.kind == "info"]
+        assert all(not item.enabled for item in top_info)
+        assert any("缺少必要权限" in item.title for item in top_info)
+        assert any("缺少权限" in item.title for item in top_info)
+        top_actions = {item.action_id: item for item in items if item.kind == "action"}
+        assert top_actions["open_input"].url.endswith("Privacy_ListenEvent")
+        assert top_actions["quit"].title == "退出"
 
-        actions = {item.action_id: item for item in items if item.kind == "action"}
-        assert actions["open_accessibility"].url == permissions.PRIVACY_SETTINGS_URLS["accessibility"]
-        assert actions["open_accessibility"].url.endswith("Privacy_Accessibility")
-        assert actions["open_input"].url.endswith("Privacy_ListenEvent")
-        assert actions["open_mic"].url.endswith("Privacy_Microphone")
-        assert actions["open_logs"].title == "查看运行日志"
-        assert actions["reload"].title == "重载服务"
-        assert actions["quit"].title == "退出 Recordian"
+        # All macOS diagnostics & privacy links are converged inside 权限与诊断 submenu.
+        diag = next(item for item in items if item.kind == "submenu" and item.title == "权限与诊断")
+        diag_info = [item for item in diag.children if item.kind == "info"]
+        assert "辅助功能 ✓" in diag_info[0].title and "输入监控 ✗" in diag_info[0].title
+        assert "<alt_r>" in diag_info[1].title and "<cmd_r>" in diag_info[1].title
+        assert "http://127.0.0.1:42100/v1/audio/transcriptions" in diag_info[2].title
+        diag_actions = {item.action_id: item for item in diag.children if item.kind == "action"}
+        assert diag_actions["open_accessibility"].url == permissions.PRIVACY_SETTINGS_URLS["accessibility"]
+        assert diag_actions["open_accessibility"].url.endswith("Privacy_Accessibility")
+        assert diag_actions["open_input"].url.endswith("Privacy_ListenEvent")
+        assert diag_actions["open_mic"].url.endswith("Privacy_Microphone")
+        assert diag_actions["open_logs"].title == "查看运行日志"
+        assert diag_actions["reload"].title == "重载服务"
 
 
 class TestConfigSummaryRedaction:
@@ -707,14 +721,16 @@ class TestConfigSummaryRedaction:
         assert summary.toggle_hotkey == "<cmd_r>"
         assert summary.asr_provider == "http-cloud"
         assert summary.asr_endpoint == "https://asr.example.com:8443/v1/audio/transcriptions?lang=zh"
-        rendered = "\n".join(
-            item.title
-            for item in status_app.build_menu_items(
-                status=status_app.STATUS_READY,
-                perms=status_app.PermissionSnapshot(True, True, "authorized"),
-                summary=summary,
-            )
+        built_items = status_app.build_menu_items(
+            status=status_app.STATUS_READY,
+            perms=status_app.PermissionSnapshot(True, True, "authorized"),
+            summary=summary,
         )
+        all_titles: list[str] = []
+        for item in built_items:
+            all_titles.append(item.title)
+            all_titles.extend(child.title for child in item.children)
+        rendered = "\n".join(all_titles)
         for leak in ("supersecret", "user:", "sk-LEAK123", "tok-LEAK", "sk-MUST-NOT-APPEAR", "sk-REFINE", "raw-token-secret", "my-password"):
             assert leak not in rendered
 
