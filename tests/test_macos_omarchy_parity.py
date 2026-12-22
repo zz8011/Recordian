@@ -709,6 +709,134 @@ class TestMacMenuOmarchyParity:
         handle.on_daemon_event({"event": "stopped"})
         assert sound_calls == ["on", "off"]
 
+    def test_root_and_submenus_disable_autoenables_items(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """P1 regression: AppKit autoenablesItems defaults to True and overrides setEnabled_(False)."""
+        cfg_path = tmp_path / "hotkey.json"
+        cfg_path.write_text(json.dumps({"hotkey": "<ctrl_r>", "enable_text_refine": False}), encoding="utf-8")
+        perms = status_app.PermissionSnapshot(True, True, "authorized")
+        created_menus: list[_RecordingMenu] = []
+
+        class _RecordingMenu:
+            def __init__(self) -> None:
+                self.autoenables_items = True  # AppKit default YES
+                self.items: list[_RecordingItem] = []
+                created_menus.append(self)
+
+            @classmethod
+            def alloc(cls):
+                return object.__new__(cls)
+
+            def init(self):
+                self.__init__()
+                return self
+
+            def setAutoenablesItems_(self, val: bool) -> None:
+                self.autoenables_items = bool(val)
+
+            def setDelegate_(self, _d) -> None:
+                return None
+
+            def removeAllItems(self) -> None:
+                self.items.clear()
+
+            def addItem_(self, item) -> None:
+                self.items.append(item)
+
+        class _RecordingItem:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            @staticmethod
+            def separatorItem():
+                item = _RecordingItem()
+                item.title = "---"
+                item.submenu = None
+                item.enabled = False
+                return item
+
+            def initWithTitle_action_keyEquivalent_(self, title, _action, _key):
+                self.title = title
+                self.submenu = None
+                self.enabled = True
+                return self
+
+            def setTarget_(self, _t) -> None:
+                return None
+
+            def setEnabled_(self, val: bool) -> None:
+                self.enabled = bool(val)
+
+            def setSubmenu_(self, sub) -> None:
+                self.submenu = sub
+
+            def setState_(self, _s) -> None:
+                return None
+
+            def setRepresentedObject_(self, _o) -> None:
+                return None
+
+        class _FakeNSObject:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            def init(self):
+                return self
+
+        holder: dict[str, object] = {"menu": None}
+        status_item = SimpleNamespace(
+            button=lambda: None,
+            menu=lambda: holder["menu"],
+            setMenu_=lambda m: holder.__setitem__("menu", m),
+        )
+        sm = status_app.StatusStateMachine(permissions=perms)
+        controller = SimpleNamespace(
+            is_running=lambda: True,
+            start=lambda: True,
+            stop=lambda: None,
+            reload=lambda *, permissions_granted: True,
+        )
+        appkit = status_app._AppKitModules(
+            appkit=SimpleNamespace(
+                NSMenu=_RecordingMenu,
+                NSMenuItem=_RecordingItem,
+                NSControlStateValueOn=1,
+                NSControlStateValueOff=0,
+            ),
+            foundation=SimpleNamespace(NSObject=_FakeNSObject),
+            objc=SimpleNamespace(super=super),
+        )
+        handle = status_app.create_menu_delegate(
+            appkit=appkit,
+            state_machine=sm,
+            controller=controller,
+            status_item=status_item,
+            loaded_images={},
+            config_path=cfg_path,
+            log_path=tmp_path / "app.log",
+            app=SimpleNamespace(terminate_=lambda *_a: None),
+            overlay_hud=overlay.NoOpOverlay(),
+            sound_player=SimpleNamespace(play=lambda *_a, **_k: True, close=lambda: None),
+        )
+        monkeypatch.setattr(status_app, "probe_permissions", lambda: perms)
+
+        handle.delegate.refreshUI_(None)
+
+        root_menu = holder["menu"]
+        assert isinstance(root_menu, _RecordingMenu)
+        assert root_menu.autoenables_items is False
+        submenus = {
+            item.title: item.submenu
+            for item in root_menu.items
+            if item.submenu is not None
+        }
+        assert any(title.startswith("润色风格：") for title in submenus)
+        assert "权限与诊断" in submenus
+        assert all(m.autoenables_items is False for m in created_menus)
+
     def test_install_script_kickstart_logs_real_nonzero_exit_code(self, tmp_path: Path) -> None:
         """P2 regression: never invert launchctl kickstart with `!` (which masks $? as 0)."""
         import subprocess

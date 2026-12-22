@@ -741,6 +741,13 @@ class MenuDelegateHandle:
     is_reload_pending: Callable[[], bool]
 
 
+def _disable_autoenables(menu: Any) -> None:
+    """Disable AppKit's default autoenablesItems=YES so setEnabled_(False) is honored."""
+    setter = getattr(menu, "setAutoenablesItems_", None)
+    if callable(setter):
+        setter(False)
+
+
 def _render_menu_specs(
     *,
     AppKit: Any,
@@ -749,6 +756,7 @@ def _render_menu_specs(
     target: Any,
     action_map: dict[str, str],
 ) -> None:
+    _disable_autoenables(menu)
     on_state = int(getattr(AppKit, "NSControlStateValueOn", 1))
     off_state = int(getattr(AppKit, "NSControlStateValueOff", 0))
     for spec in specs:
@@ -758,6 +766,7 @@ def _render_menu_specs(
         if spec.kind == "submenu":
             parent_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(spec.title, None, "")
             submenu = AppKit.NSMenu.alloc().init()
+            _disable_autoenables(submenu)
             _render_menu_specs(
                 AppKit=AppKit,
                 menu=submenu,
@@ -942,6 +951,7 @@ def create_menu_delegate(
             menu = status_item.menu()
             if menu is None:
                 menu = AppKit.NSMenu.alloc().init()
+                _disable_autoenables(menu)
                 menu.setDelegate_(self)
                 status_item.setMenu_(menu)
             menu.removeAllItems()
