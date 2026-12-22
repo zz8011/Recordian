@@ -62,6 +62,8 @@ MENUBAR_ICON_SOURCES: dict[str, str] = {
     "permission_needed": "logo-error.png",
 }
 
+SOUND_ASSETS: tuple[str, ...] = ("wake-on.mp3", "wake-off.mp3")
+
 
 class SigningError(RuntimeError):
     """Raised when no valid stable signing identity is available and ad-hoc is disallowed."""
@@ -391,6 +393,20 @@ def build_menubar_icons(output_dir: Path, *, assets_dir: Path) -> dict[str, Path
     return generated
 
 
+def build_sound_assets(output_dir: Path, *, assets_dir: Path) -> dict[str, Path]:
+    """Copy required start/stop cue audio files into ``Contents/Resources/sounds``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    copied: dict[str, Path] = {}
+    for filename in SOUND_ASSETS:
+        source = assets_dir / filename
+        if not source.is_file():
+            raise BundleBuildError(f"找不到必需提示音资源：{source}")
+        target = output_dir / filename
+        shutil.copy2(source, target)
+        copied[filename] = target
+    return copied
+
+
 def build_launcher_compile_cmd(
     *,
     source_c: Path,
@@ -503,9 +519,10 @@ def assemble_app_bundle(
         encoding="utf-8",
     )
 
-    # 3. Official AppIcon.icns + menu-bar state icons
+    # 3. Official AppIcon.icns + menu-bar state icons + start/stop sound cues
     build_app_icon(resources_dir / "AppIcon.icns", source_logo=source_logo)
     build_menubar_icons(icons_dir, assets_dir=assets_dir)
+    build_sound_assets(resources_dir / "sounds", assets_dir=assets_dir)
 
     # 4. Native Mach-O launcher (never a #!/bin/sh wrapper)
     python_include = detect_python_include(venv_python)

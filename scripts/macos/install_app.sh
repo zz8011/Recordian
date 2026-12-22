@@ -219,7 +219,11 @@ with plist_path.open("wb") as fh:
 
 if [[ "${SKIP_LOAD}" -eq 0 ]]; then
   launchctl bootstrap "gui/${UID_NUM}" "${LAUNCHAGENT_PLIST}"
-  launchctl kickstart -k "gui/${UID_NUM}/${LAUNCHAGENT_LABEL}" >/dev/null 2>&1 || true
+  kick_rc=0
+  launchctl kickstart -k "gui/${UID_NUM}/${LAUNCHAGENT_LABEL}" >/dev/null 2>&1 || kick_rc=$?
+  if [[ "${kick_rc}" -ne 0 ]]; then
+    echo "[WARN] launchctl kickstart -k returned exit code ${kick_rc} for ${LAUNCHAGENT_LABEL}" >&2
+  fi
 fi
 
 # 6. Verify code signature metadata and strict deep integrity.
