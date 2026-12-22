@@ -18,6 +18,10 @@ qwen-asr = ["qwen-asr>=0.0.6", "torch>=2.0.0"]
 confucius-asr = ["websocket-client>=1.7.0"]
 correction = ["requests>=2.31.0", "pypinyin>=0.50.0"]
 hotkey = ["pynput>=1.7.7"]
+# macOS 菜单栏 App：AppKit/Foundation（PyObjC 13 需 objc.super 初始化）+ AVFoundation
+# （AVCaptureDevice.requestAccessForMediaType_completionHandler_ 麦克风授权弹窗，缺一不可，
+#  缺 AVFoundation 会让 request_microphone_permission 静默失败并卡死 permission_needed）。
+macos = ["pyobjc-framework-Cocoa>=10.0", "pyobjc-framework-AVFoundation>=10.0"]
 gui = ["pynput>=1.7.7", "pyglet>=2.0.10", "sounddevice>=0.4.6", "numpy>=1.20.0"]
 wake = ["sherpa-onnx>=1.10.0", "sounddevice>=0.4.6", "numpy>=1.20.0", "pypinyin>=0.50.0", "sentencepiece>=0.2.0", "webrtcvad-wheels>=2.0.14"]
 dev = ["pytest>=8.0", "pytest-cov>=4.0.0", "pytest-xdist>=3.5", "imageio-ffmpeg>=0.6", "ruff>=0.1.0", "mypy==1.19.1", "types-requests>=2.31.0", "sentry-sdk>=3.0.0", "numpy>=1.20.0", "psutil>=5.9.0", "flask>=3.1.3", "werkzeug>=3.1.9", "websocket-client>=1.7.0", "websockets>=13.0", "requests>=2.31.0", "pypinyin>=0.50.0", "pyyaml>=6.0"]

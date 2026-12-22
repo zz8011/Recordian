@@ -75,6 +75,14 @@ if [[ ! -x "${VENV_PYTHON}" ]]; then
   exit 1
 fi
 
+# Fail closed: the menu-bar app hard-requires PyObjC AppKit (status item) AND AVFoundation
+# (AVCaptureDevice.requestAccessForMediaType microphone prompt). A venv missing AVFoundation
+# would silently deadlock the app in permission_needed after install.
+if ! "${VENV_PYTHON}" -c 'import AppKit, AVFoundation' >/dev/null 2>&1; then
+  echo "[ERROR] venv 缺少 macOS PyObjC 依赖（需要 AppKit + AVFoundation）：请先运行 uv pip install -e '.[macos]'" >&2
+  exit 1
+fi
+
 # 1. Build and sign into staging directory (fail-closed if no stable signing cert).
 BUILD_CMD=(
   "${VENV_PYTHON}" "${REPO_ROOT}/scripts/macos/build_app.py"

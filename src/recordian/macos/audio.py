@@ -2,16 +2,43 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 BACKEND = "avfoundation"
 DEFAULT_INPUT = ":0"  # avfoundation index 0 is always the system default input.
 
+# LaunchServices GUI launches start with PATH=/usr/bin:/bin:/usr/sbin:/sbin, so
+# shutil.which("ffmpeg") misses Homebrew. These absolute fallbacks are the single
+# deterministic ffmpeg-resolution authority for the macOS backend.
+FFMPEG_FALLBACK_CANDIDATES = ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
+
+_NO_FFMPEG = (
+    "未找到 ffmpeg 可执行文件：请先安装 Homebrew 版 ffmpeg（brew install ffmpeg），"
+    "并确认 /opt/homebrew/bin/ffmpeg 存在且可执行"
+)
+
 _NO_MIC = (
     "未检测到麦克风设备：请连接麦克风，或在「系统设置 → 声音 → 输入」中选择输入设备后重试"
 )
+
+
+def resolve_ffmpeg_binary() -> str | None:
+    """Locate an executable ffmpeg under the current PATH, then Homebrew absolute paths.
+
+    Returns ``None`` (never a guess) when no executable ffmpeg exists; callers must
+    surface the distinct 「未找到 ffmpeg」 error instead of conflating it with no mic.
+    """
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in FFMPEG_FALLBACK_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def parse_avfoundation_devices(output: str) -> list[tuple[int, str]]:
@@ -115,7 +142,7 @@ def choose_record_backend(ffmpeg_bin: str | None) -> str:
     from .permissions import microphone_authorization_status
 
     if ffmpeg_bin is None:
-        raise RuntimeError("未找到 ffmpeg：请先安装 Homebrew 版 ffmpeg（brew install ffmpeg）")
+        raise RuntimeError(_NO_FFMPEG)
     status = microphone_authorization_status()
     if status in {"denied", "restricted"}:
         raise RuntimeError(

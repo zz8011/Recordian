@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import plistlib
 import shutil
@@ -11,6 +12,7 @@ import sys
 import sysconfig
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -310,22 +312,351 @@ class TestPermissionStateMachineAndMenu:
     def test_permission_recovery_and_loss_callbacks_fire_on_edges(self) -> None:
         events: list[str] = []
         sm = status_app.StatusStateMachine(
-            permissions=status_app.PermissionSnapshot(accessibility=False, input_monitoring=True),
+            permissions=status_app.PermissionSnapshot(accessibility=False, input_monitoring=True, microphone="authorized"),
             on_permissions_restored=lambda: events.append("restored"),
             on_permissions_lost=lambda: events.append("lost"),
         )
         # Still missing accessibility -> no callback.
-        assert sm.update_permissions(status_app.PermissionSnapshot(False, True)) == status_app.STATUS_PERMISSION_NEEDED
+        assert (
+            sm.update_permissions(status_app.PermissionSnapshot(False, True, "authorized"))
+            == status_app.STATUS_PERMISSION_NEEDED
+        )
         assert events == []
         # Both granted -> fires restored once.
-        assert sm.update_permissions(status_app.PermissionSnapshot(True, True)) == status_app.STATUS_READY
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "authorized")) == status_app.STATUS_READY
         assert events == ["restored"]
         # Repeated granted poll -> must not fire restored again.
-        assert sm.update_permissions(status_app.PermissionSnapshot(True, True)) == status_app.STATUS_READY
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "authorized")) == status_app.STATUS_READY
         assert events == ["restored"]
         # Lose input monitoring -> transitions to PERMISSION_NEEDED and fires lost.
-        assert sm.update_permissions(status_app.PermissionSnapshot(True, False)) == status_app.STATUS_PERMISSION_NEEDED
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, False, "authorized")) == status_app.STATUS_PERMISSION_NEEDED
         assert events == ["restored", "lost"]
+
+    def test_mic_not_determined_blocks_ready_and_recovers_without_restart(self) -> None:
+        """mic not_determined gates the daemon; the authorized edge auto-starts it (no kill/restart)."""
+        events: list[str] = []
+        sm = status_app.StatusStateMachine(
+            permissions=status_app.PermissionSnapshot(True, True, "not_determined"),
+            on_permissions_restored=lambda: events.append("restored"),
+            on_permissions_lost=lambda: events.append("lost"),
+        )
+        # 辅助功能+输入监控已授权但麦克风未授权：绝不 ready，也绝不误报「未检测到麦克风设备」。
+        assert sm.status == status_app.STATUS_PERMISSION_NEEDED
+        assert sm.handle_daemon_event("ready") == status_app.STATUS_PERMISSION_NEEDED
+        assert sm.handle_daemon_event("recording_started") == status_app.STATUS_PERMISSION_NEEDED
+        assert sm.last_error == ""
+        assert "未检测到麦克风设备" not in status_app.mic_permission_blocker("not_determined")
+        # 用户在原生弹窗点「允许」-> authorized 边沿触发 restored（守护线程自动拉起）。
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "authorized")) == status_app.STATUS_READY
+        assert events == ["restored"]
+        # 麦克风被撤权 -> 边沿触发 lost，守护线程暂停。
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "denied")) == status_app.STATUS_PERMISSION_NEEDED
+        assert events == ["restored", "lost"]
+
+    @pytest.mark.parametrize("mic_status", ["not_determined", "denied", "restricted"])
+    def test_mic_blocked_menu_never_claims_no_mic_and_offers_prompt(self, mic_status: str) -> None:
+        perms = status_app.PermissionSnapshot(True, True, mic_status)
+        items = status_app.build_menu_items(
+            status=status_app.STATUS_PERMISSION_NEEDED, perms=perms, summary=status_app.ConfigSummary()
+        )
+        titles = "\n".join(item.title for item in items)
+        blocker = status_app.mic_permission_blocker(mic_status)
+        assert blocker and blocker in titles
+        # 负测：绝不误报「未检测到麦克风设备」。
+        assert "未检测到麦克风设备" not in titles
+        actions = {item.action_id: item for item in items if item.kind == "action"}
+        expected_title = "请求麦克风权限" if mic_status == "not_determined" else "打开麦克风设置"
+        assert actions["open_mic"].title == expected_title
+
+    def test_mic_authorized_menu_has_no_blocker(self) -> None:
+        perms = status_app.PermissionSnapshot(True, True, "authorized")
+        items = status_app.build_menu_items(status=status_app.STATUS_READY, perms=perms, summary=status_app.ConfigSummary())
+        assert status_app.mic_permission_blocker("authorized") == ""
+        assert not any("待授权麦克风" in item.title or "麦克风权限被拒绝" in item.title for item in items)
+        actions = {item.action_id: item for item in items if item.kind == "action"}
+        assert actions["open_mic"].title == "打开麦克风设置"
+
+    def test_poll_edge_auto_requests_mic_exactly_once_then_recovers(self) -> None:
+        """P2 负测：启动时 hotkey 未就绪不弹窗；hotkey 就绪边沿补弹恰好 1 次；授权后自动恢复。"""
+        requests: list[str] = []
+
+        def _fake_probe(hotkey_ready: bool, microphone: str) -> status_app.PermissionSnapshot:
+            return status_app.PermissionSnapshot(hotkey_ready, hotkey_ready, microphone)
+
+        # 启动快照：hotkey 未就绪 + mic not_determined -> 启动块不弹窗。
+        perms = _fake_probe(False, "not_determined")
+        assert perms.hotkey_ready is False
+
+        # 轮询边沿判定：纯函数驱动，恰好一次。
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=False, microphone="not_determined", auto_requested=False
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="not_determined", auto_requested=False
+        ) is True
+        requests.append("fired")
+        # 已弹过 / 麦克风已定（denied）/ hotkey 又丢失：绝不重复弹。
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="not_determined", auto_requested=True
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=True, microphone="denied", auto_requested=False
+        ) is False
+        assert status_app.should_auto_request_mic(
+            hotkey_ready=False, microphone="not_determined", auto_requested=False
+        ) is False
+        assert requests == ["fired"]
+
+        # 允许后状态机自动恢复拉起守护线程（既有 restored 边沿契约）。
+        events: list[str] = []
+        sm = status_app.StatusStateMachine(
+            permissions=status_app.PermissionSnapshot(True, True, "not_determined"),
+            on_permissions_restored=lambda: events.append("restored"),
+            on_permissions_lost=lambda: events.append("lost"),
+        )
+        assert sm.update_permissions(status_app.PermissionSnapshot(True, True, "authorized")) == status_app.STATUS_READY
+        assert events == ["restored"]
+
+    def test_open_mic_prompt_true_never_opens_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        result = status_app.run_mic_permission_prompt(
+            microphone="not_determined",
+            request=lambda: permissions.MIC_REQUEST_REQUESTED,
+        )
+        assert result == "prompted"
+        assert opened == []  # 弹窗成功绝不误跳系统设置
+
+    def test_open_mic_prompt_false_falls_back_to_settings_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """M7-openmic-wiring 负测：AVFoundation 缺失导致请求失败时，必须告警并回退系统设置。"""
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        # logging_config 会把 "recordian" logger 的 propagate 置 False，caplog 依赖 root 传播
+        # 会丢记录：直接向目标 logger 挂 handler，保证任何全局日志配置下都能断言。
+        status_app.logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger="recordian.macos.status_app"):
+                result = status_app.run_mic_permission_prompt(
+                microphone="not_determined",
+                request=lambda: permissions.MIC_REQUEST_UNAVAILABLE,
+            )
+        finally:
+            status_app.logger.removeHandler(caplog.handler)
+        assert result == "settings"
+        assert opened == ["mic"]
+        assert any("回退" in rec.message for rec in caplog.records)
+
+    @pytest.mark.parametrize("mic_status", ["denied", "restricted"])
+    def test_open_mic_denied_goes_straight_to_settings(
+        self, monkeypatch: pytest.MonkeyPatch, mic_status: str
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        result = status_app.run_mic_permission_prompt(
+            microphone=mic_status, request=lambda: permissions.MIC_REQUEST_REQUESTED
+        )
+        assert result == "settings"
+        assert opened == ["mic"]
+
+    def test_pyobjc_avfoundation_dependency_declared(self) -> None:
+        """契约测试：防止未来误删 AVFoundation 依赖声明（实机曾因此静默死锁）。"""
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert "pyobjc-framework-AVFoundation" in pyproject
+        assert "pyobjc-framework-Cocoa" in pyproject
+        assert "macos =" in pyproject
+
+    def test_install_script_fail_closed_precheck_for_avfoundation(self) -> None:
+        script = (REPO_ROOT / "scripts" / "macos" / "install_app.sh").read_text(encoding="utf-8")
+        assert "import AppKit, AVFoundation" in script
+        assert "uv pip install -e '.[macos]'" in script
+        # 负测：探测命令在缺 AVFoundation 的解释器上必须非 0 退出（fail-closed 语义实跑）。
+        probe = "import AppKit, AVFoundation"
+        if sys.platform != "darwin":
+            bad = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+            assert bad.returncode != 0, "非 darwin 解释器应缺 AVFoundation，预检必须红"
+        good = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, types; sys.modules['AppKit']=types.ModuleType('AppKit');"
+                "sys.modules['AVFoundation']=types.ModuleType('AVFoundation');" + probe,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert good.returncode == 0, good.stderr
+
+class TestMenuDelegateRealDrive:
+    """直接构造 delegate 并实调 pollTimer_/openMic_（杀 M5/M6 轮询/菜单接线变异）。"""
+
+    @staticmethod
+    def _build(
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        probe_seq: list[status_app.PermissionSnapshot],
+        request_outcomes: list[str],
+    ):
+        probe_iter = iter(probe_seq)
+        outcome_iter = iter(request_outcomes)
+        calls = {"request": 0}
+
+        def _fake_request(_cb: object) -> str:
+            calls["request"] += 1
+            return next(outcome_iter)
+
+        monkeypatch.setattr(status_app.permissions, "request_microphone_permission", _fake_request)
+        monkeypatch.setattr(status_app, "probe_permissions", lambda: next(probe_iter))
+
+        class _FakeNSObject:
+            @classmethod
+            def alloc(cls) -> _FakeNSObject:
+                return cls()
+
+            def init(self) -> _FakeNSObject:
+                return self
+
+        appkit = status_app._AppKitModules(
+            appkit=SimpleNamespace(),
+            foundation=SimpleNamespace(NSObject=_FakeNSObject),
+            objc=SimpleNamespace(super=super),
+        )
+        lifecycle: list[str] = []
+        sm = status_app.StatusStateMachine(
+            permissions=status_app.PermissionSnapshot(False, False, "not_determined"),
+            on_permissions_restored=lambda: lifecycle.append("restored"),
+            on_permissions_lost=lambda: lifecycle.append("lost"),
+        )
+        controller = SimpleNamespace(
+            reload=lambda *, permissions_granted: lifecycle.append(f"reload:{permissions_granted}") or True,
+            stop=lambda: lifecycle.append("stop"),
+            start=lambda: lifecycle.append("start") or True,
+            is_running=lambda: False,
+        )
+        handle = status_app.create_menu_delegate(
+            appkit=appkit,
+            state_machine=sm,
+            controller=controller,
+            status_item=SimpleNamespace(button=lambda: None, menu=lambda: SimpleNamespace()),
+            loaded_images={},
+            config_path=tmp_path / "hotkey.json",
+            log_path=tmp_path / "app.log",
+            app=SimpleNamespace(terminate_=lambda *_a: None),
+        )
+        handle.delegate.refreshUI_ = lambda *_a, **_k: None
+        return handle, calls, lifecycle
+
+    def test_polltimer_auto_requests_once_on_hotkey_ready_edge_then_recovers(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        handle, calls, lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[
+                status_app.PermissionSnapshot(True, True, "not_determined"),  # poll 1：边沿
+                status_app.PermissionSnapshot(True, True, "not_determined"),  # poll 2：不重复
+                status_app.PermissionSnapshot(True, True, "authorized"),  # poll 3：恢复
+            ],
+            request_outcomes=["requested"],
+        )
+        handle.delegate.pollTimer_(None)
+        assert calls["request"] == 1
+        handle.delegate.pollTimer_(None)
+        assert calls["request"] == 1  # 恰好一次，绝不连弹
+        handle.delegate.pollTimer_(None)
+        assert calls["request"] == 1
+        assert lifecycle == ["restored"]  # 授权后 restored 边沿触发（拉起守护线程由 run loop 回调完成）
+
+    def test_polltimer_unavailable_stops_retry_spin(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog) -> None:
+        handle, calls, _lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[
+                status_app.PermissionSnapshot(True, True, "not_determined"),
+                status_app.PermissionSnapshot(True, True, "not_determined"),
+                status_app.PermissionSnapshot(True, True, "not_determined"),
+            ],
+            request_outcomes=["unavailable"],
+        )
+        status_app.logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger="recordian.macos.status_app"):
+                for _ in range(3):
+                    handle.delegate.pollTimer_(None)
+        finally:
+            status_app.logger.removeHandler(caplog.handler)
+        assert calls["request"] == 1  # 不可用即停，绝不每 2s 空转重试
+        assert any("停止自动重试" in rec.message for rec in caplog.records)
+
+    def test_openmic_not_determined_requested_never_opens_settings(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        handle, calls, _lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[status_app.PermissionSnapshot(True, True, "not_determined")],
+            request_outcomes=["requested"],
+        )
+        handle.delegate.openMic_(None)
+        assert calls["request"] == 1
+        assert opened == []  # 弹窗成功绝不误跳系统设置
+
+    def test_openmic_not_determined_unavailable_falls_back_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        handle, calls, _lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[status_app.PermissionSnapshot(True, True, "not_determined")],
+            request_outcomes=["unavailable"],
+        )
+        status_app.logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger="recordian.macos.status_app"):
+                handle.delegate.openMic_(None)
+        finally:
+            status_app.logger.removeHandler(caplog.handler)
+        assert calls["request"] == 1
+        assert opened == ["mic"]  # 必调系统设置回退，消灭死按钮
+        assert any("回退" in rec.message for rec in caplog.records)
+
+    def test_openmic_denied_goes_straight_to_settings(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        handle, calls, _lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[status_app.PermissionSnapshot(True, True, "denied")],
+            request_outcomes=[],
+        )
+        handle.delegate.openMic_(None)
+        assert calls["request"] == 0  # denied 绝不触发弹窗
+        assert opened == ["mic"]
+
+    def test_openmic_in_progress_does_not_open_settings(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """in-flight（用户刚点过、弹窗已在上屏）时绝不误跳系统设置。"""
+        opened: list[str] = []
+        monkeypatch.setattr(status_app.permissions, "open_privacy_settings", lambda kind: opened.append(kind) or True)
+        handle, calls, _lifecycle = self._build(
+            monkeypatch,
+            tmp_path,
+            probe_seq=[status_app.PermissionSnapshot(True, True, "not_determined")],
+            request_outcomes=["in_progress"],
+        )
+        handle.delegate.openMic_(None)
+        assert calls["request"] == 1
+        assert opened == []
+
 
     def test_menu_items_include_all_required_entries_and_deep_links(self) -> None:
         perms = status_app.PermissionSnapshot(accessibility=True, input_monitoring=False, microphone="authorized")
@@ -519,6 +850,9 @@ class TestNativeLauncherAndScripts:
             "runtime.json",
             "-psn_",
             "_NSGetExecutablePath",
+            "ensure_homebrew_path",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
         ):
             assert token in src, f"Missing required launcher token: {token}"
         assert "#!/bin/sh" not in src and "#!/bin/bash" not in src
@@ -625,6 +959,253 @@ class TestNativeLauncherAndScripts:
         fail_proc = subprocess.run([str(exe_path)], env=fail_env, capture_output=True, text=True, check=False)
         assert fail_proc.returncode != 0
         assert "runtime.json" in fail_proc.stderr
+
+    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
+    def test_launcher_merges_homebrew_path_under_launchservices_minimal_env(self, tmp_path: Path) -> None:
+        """LaunchServices PATH=/usr/bin:/bin must gain /opt/homebrew/bin + /usr/local/bin, no dupes."""
+        inc = sysconfig.get_path("include")
+        libdir = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        libpy = Path(libdir) / ldlib if libdir and ldlib else None
+        if not inc or not (Path(inc) / "Python.h").exists() or libpy is None or not libpy.exists():
+            pytest.skip("Python.h or libpython not present")
+
+        venv_dir = tmp_path / "path-venv"
+        venv_bin = venv_dir / "bin"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        (venv_dir / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).resolve().parent}\ninclude-system-site-packages = false\n"
+            f"version = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf-8",
+        )
+        (site_packages / "recordian_path_probe.py").write_text(
+            "import json, os\nprint(json.dumps({'path': os.environ.get('PATH', '')}))\n",
+            encoding="utf-8",
+        )
+
+        app_dir = tmp_path / "Recordian.app"
+        exe_path = app_dir / "Contents" / "MacOS" / "Recordian"
+        res_dir = app_dir / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        app_bundle.compile_launcher(
+            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
+            output_bin=exe_path,
+            python_include=Path(inc),
+        )
+        (res_dir / "runtime.json").write_text(
+            json.dumps(
+                app_bundle.build_runtime_config(
+                    libpython=libpy.resolve(),
+                    venv_python=venv_python,
+                    working_dir=tmp_path,
+                    entry_module="recordian_path_probe",
+                    entry_command="",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        # 模拟 LaunchServices 最小环境：PATH 只有系统目录，且不含任何用户注入。
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LANG": "C.UTF-8",
+        }
+        proc = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        child_path = json.loads(proc.stdout)["path"]
+        entries = child_path.split(":")
+        assert "/opt/homebrew/bin" in entries
+        assert "/usr/local/bin" in entries
+        assert "/usr/bin" in entries and "/bin" in entries
+        # 不重复拼接、不引入相对路径。
+        assert len(entries) == len(set(entries))
+        assert all(e.startswith("/") for e in entries)
+
+        # 已含 Homebrew 路径的环境不得重复追加。
+        env2 = dict(env)
+        env2["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin"
+        proc2 = subprocess.run([str(exe_path)], env=env2, capture_output=True, text=True, check=False)
+        assert proc2.returncode == 0, proc2.stderr
+        entries2 = json.loads(proc2.stdout)["path"].split(":")
+        assert entries2.count("/opt/homebrew/bin") == 1
+
+    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
+    @pytest.mark.parametrize(
+        "relative_path",
+        [None, "", ":/usr/bin", "/usr/bin:", "/usr/bin::/bin", "/usr/bin:.:/bin", "/usr/bin:rel/bin:/bin"],
+        ids=[
+            "unset",
+            "empty",
+            "leading-colon",
+            "trailing-colon",
+            "double-colon",
+            "middle-dot",
+            "middle-relative",
+        ],
+    )
+    def test_launcher_never_emits_empty_or_relative_path_segments(
+        self, tmp_path: Path, relative_path: str | None
+    ) -> None:
+        """P1 负测：unset / 空 / 相对混杂 / 前导尾随冒号 / 双冒号 PATH 下结果绝不含
+        前导 ':'、尾随 ':'、'::' 或相对段（空段 == CWD 会劫持 ./ffmpeg）。"""
+        inc = sysconfig.get_path("include")
+        libdir = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        libpy = Path(libdir) / ldlib if libdir and ldlib else None
+        if not inc or not (Path(inc) / "Python.h").exists() or libpy is None or not libpy.exists():
+            pytest.skip("Python.h or libpython not present")
+
+        venv_dir = tmp_path / "seg-venv"
+        venv_bin = venv_dir / "bin"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        (venv_dir / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).resolve().parent}\ninclude-system-site-packages = false\n"
+            f"version = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf-8",
+        )
+        (site_packages / "recordian_path_probe.py").write_text(
+            "import json, os\nprint(json.dumps({'path': os.environ.get('PATH', '')}))\n",
+            encoding="utf-8",
+        )
+
+        app_dir = tmp_path / "Recordian.app"
+        exe_path = app_dir / "Contents" / "MacOS" / "Recordian"
+        res_dir = app_dir / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        app_bundle.compile_launcher(
+            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
+            output_bin=exe_path,
+            python_include=Path(inc),
+        )
+        (res_dir / "runtime.json").write_text(
+            json.dumps(
+                app_bundle.build_runtime_config(
+                    libpython=libpy.resolve(),
+                    venv_python=venv_python,
+                    working_dir=tmp_path,
+                    entry_module="recordian_path_probe",
+                    entry_command="",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        env = {"HOME": str(tmp_path), "LANG": "C.UTF-8"}
+        if relative_path is not None:
+            env["PATH"] = relative_path
+        proc = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        child_path = json.loads(proc.stdout)["path"]
+        assert child_path and not child_path.startswith(":")
+        assert not child_path.endswith(":")
+        assert "::" not in child_path
+        entries = child_path.split(":")
+        assert all(e.startswith("/") for e in entries), child_path
+        assert "/opt/homebrew/bin" in entries
+        assert "/usr/local/bin" in entries
+        if relative_path == "/usr/bin:rel/bin:/bin":
+            # 合法绝对段被保留，中间相对段被剔除。
+            assert "/usr/bin" in entries and "/bin" in entries
+            assert not any(e.startswith("rel") for e in entries)
+        if relative_path and "usr/bin" in relative_path:
+            # 继承段去重：/usr/bin 在结果中只出现一次。
+            assert entries.count("/usr/bin") == 1
+
+    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
+    @pytest.mark.parametrize(
+        "dirty_path",
+        ["", ":/usr/bin", "/usr/bin:.:/bin", "/usr/bin:", "/usr/bin::/bin"],
+        ids=["empty", "leading-colon", "middle-dot", "trailing-colon", "double-colon"],
+    )
+    def test_launcher_path_cannot_be_hijacked_by_cwd_ffmpeg_decoy(
+        self, tmp_path: Path, dirty_path: str
+    ) -> None:
+        """诱饵反劫持实测：cwd 下放可执行 ./ffmpeg，脏 PATH 启动后 shutil.which 绝不命中它。"""
+        import shutil as _shutil
+        import stat
+
+        inc = sysconfig.get_path("include")
+        libdir = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        libpy = Path(libdir) / ldlib if libdir and ldlib else None
+        if not inc or not (Path(inc) / "Python.h").exists() or libpy is None or not libpy.exists():
+            pytest.skip("Python.h or libpython not present")
+
+        venv_dir = tmp_path / "decoy-venv"
+        venv_bin = venv_dir / "bin"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(Path(sys.executable).resolve())
+        (venv_dir / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).resolve().parent}\ninclude-system-site-packages = false\n"
+            f"version = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf-8",
+        )
+        (site_packages / "recordian_path_probe.py").write_text(
+            "import json, os\nprint(json.dumps({'path': os.environ.get('PATH', '')}))\n",
+            encoding="utf-8",
+        )
+
+        # 诱饵：cwd 下的可执行 ./ffmpeg（若空段被解释为 CWD，which 会命中它）。
+        decoy = tmp_path / "ffmpeg"
+        decoy.write_text("#!/bin/sh\necho DECOY\n", encoding="utf-8")
+        decoy.chmod(decoy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        app_dir = tmp_path / "Recordian.app"
+        exe_path = app_dir / "Contents" / "MacOS" / "Recordian"
+        res_dir = app_dir / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        app_bundle.compile_launcher(
+            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
+            output_bin=exe_path,
+            python_include=Path(inc),
+        )
+        (res_dir / "runtime.json").write_text(
+            json.dumps(
+                app_bundle.build_runtime_config(
+                    libpython=libpy.resolve(),
+                    venv_python=venv_python,
+                    working_dir=tmp_path,
+                    entry_module="recordian_path_probe",
+                    entry_command="",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        env = {"HOME": str(tmp_path), "LANG": "C.UTF-8", "PATH": dirty_path}
+        proc = subprocess.run(
+            [str(exe_path)], env=env, cwd=tmp_path, capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+        child_path = json.loads(proc.stdout)["path"]
+        assert child_path
+        assert not child_path.startswith(":") and not child_path.endswith(":") and "::" not in child_path
+        assert all(e.startswith("/") for e in child_path.split(":"))
+        # shutil.which 语义级反劫持断言：脏 PATH 下绝不允许命中 cwd 诱饵。
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp_path)
+            assert _shutil.which("ffmpeg", path=child_path) != str(decoy)
+            assert _shutil.which("ffmpeg", path=child_path) is None or not _shutil.which(
+                "ffmpeg", path=child_path
+            ).startswith(str(tmp_path))
+        finally:
+            os.chdir(old_cwd)
 
     def test_install_script_safety_and_domain_isolation(self) -> None:
         script = (REPO_ROOT / "scripts" / "macos" / "install_app.sh").read_text(encoding="utf-8")
