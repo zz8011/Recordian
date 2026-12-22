@@ -984,10 +984,37 @@ def build_ptt_hotkey_handlers(
                         # the only safe classification is uncertain.
                         composition_now = bool(getattr(realtime_asr_worker, "composition_started", False))
                         refused_now = bool(getattr(realtime_asr_worker, "composition_refused", False))
+                        segments_now = int(getattr(realtime_asr_worker, "segments_committed", 0) or 0)
                         begin_may_be_pending = bool(
                             resolve_remote_paste_routing(args).commit_local
                         ) and _composition_capable_committer(committer)
-                        if composition_now or refused_now or begin_may_be_pending:
+                        if segments_now > 0:
+                            # Prefix segments are already on the wire: keep the
+                            # committed-prefix contract even on timeout so the
+                            # pipeline never receives prefetched_commit_info=None
+                            # (which would trigger a duplicate full-audio fallback)
+                            # while continuous_partial_failure reports the prefix.
+                            realtime_segments_committed = segments_now
+                            realtime_outcome = "uncertain"
+                            realtime_commit_info = {
+                                "backend": getattr(committer, "backend_name", "fcitx"),
+                                "committed": True,
+                                "detail": "realtime_asr_timeout_prefix_kept",
+                                "outcome": "uncertain",
+                                "segments_committed": segments_now,
+                            }
+                            on_state(
+                                {
+                                    "event": "log",
+                                    "message": (
+                                        "realtime_asr_timeout_prefix_kept:"
+                                        f" timeout_s={asr_timeout_s:.1f}"
+                                        f" segments_committed={segments_now}"
+                                        " 已提交前缀保留，不回退整句提交"
+                                    ),
+                                }
+                            )
+                        elif composition_now or refused_now or begin_may_be_pending:
                             # Deadline hit while a composition session held a
                             # preedit on the focused context, was refused, or
                             # a Begin may still be pending: the outcome is
@@ -1041,6 +1068,7 @@ def build_ptt_hotkey_handlers(
                         realtime_outcome = str(getattr(realtime_asr_worker, "outcome", "") or "")
                         realtime_composition_session = getattr(realtime_asr_worker, "composition_session", None)
                         realtime_semif_applied = bool(getattr(realtime_asr_worker, "semif_applied", False))
+                        realtime_segments_committed = int(getattr(realtime_asr_worker, "segments_committed", 0) or 0)
                         if realtime_asr_worker.error:
                             on_state({"event": "log", "message": f"realtime_asr_failed: {realtime_asr_worker.error}"})
                             # A failure does not imply an empty
@@ -1059,10 +1087,6 @@ def build_ptt_hotkey_handlers(
                 # the pipeline gets no refiner at all, and its existing
                 # "already committed" contract keeps the prefetched commit
                 # (no re-transcription, no second commit, no file fallback).
-                if isinstance(realtime_asr_worker, _RealtimeASRWorkerHandle):
-                    realtime_segments_committed = int(getattr(realtime_asr_worker, "segments_committed", 0) or 0)
-                    if not realtime_outcome:
-                        realtime_outcome = str(getattr(realtime_asr_worker, "outcome", "") or "")
                 pipeline_refiner = refiner if realtime_segments_committed == 0 else None
                 if refiner is not None and realtime_segments_committed > 0:
                     on_state(

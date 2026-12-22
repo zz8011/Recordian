@@ -475,19 +475,29 @@ def _continuous_controller(monkeypatch: pytest.MonkeyPatch, worker: _RealtimeASR
         enable_streaming_refine=False,
         enable_streaming_commit=True,
     )
-    start, stop, _exit, _stop_event = build_ptt_hotkey_handlers(
+    start, stop, exit_daemon, _stop_event = build_ptt_hotkey_handlers(
         args=args,
         on_result=events.append,
         on_error=events.append,
         on_busy=events.append,
         on_state=events.append,
     )
-    return types.SimpleNamespace(start=start, stop=stop, events=events, contexts=contexts, pipeline_done=pipeline_done)
+    return types.SimpleNamespace(
+        start=start,
+        stop=stop,
+        exit=exit_daemon,
+        events=events,
+        contexts=contexts,
+        pipeline_done=pipeline_done,
+        args=args,
+    )
 
 
 def _finished_worker(*, segments: int, outcome: str) -> _RealtimeASRWorkerHandle:
     thread = threading.Thread(target=lambda: None, daemon=True)
     thread.start()
+    thread.join(timeout=1.0)
+    assert not thread.is_alive()
     worker = _RealtimeASRWorkerHandle(thread=thread, continuous=True)
     worker.segments_committed = segments
     worker.outcome = outcome
@@ -508,13 +518,17 @@ def test_committed_prefix_failure_emits_visible_error(monkeypatch: pytest.Monkey
 
     assert h.start() is True
     assert h.stop() is True
-    assert h.pipeline_done.wait(timeout=1.0) is True
+    # exit() joins recordian-postprocess after deferred_errors are flushed to on_error,
+    # avoiding the race where pipeline_done fires before deferred_errors delivery.
+    h.exit()
+    assert h.pipeline_done.is_set() is True
 
     errors = [e for e in h.events if e.get("event") == "error"]
     assert any("continuous_partial_failure" in str(e.get("error", "")) for e in errors), (
         "a failed continuous turn with a committed prefix must surface a visible error, not masquerade as success"
     )
     # The pipeline still got the preserved-prefix commit_info (no fallback).
+    assert h.contexts[0].prefetched_commit_info is not None
     assert h.contexts[0].prefetched_commit_info["committed"] is True
     assert h.contexts[0].prefetched_commit_info["segments_committed"] == 2
 
@@ -526,7 +540,8 @@ def test_clean_continuous_commit_emits_no_error(monkeypatch: pytest.MonkeyPatch)
 
     assert h.start() is True
     assert h.stop() is True
-    assert h.pipeline_done.wait(timeout=1.0) is True
+    h.exit()
+    assert h.pipeline_done.is_set() is True
 
     errors = [e for e in h.events if e.get("event") == "error"]
     assert errors == [], "a fully committed continuous turn is a normal result"
@@ -545,10 +560,92 @@ def test_no_segments_failure_needs_no_partial_error(monkeypatch: pytest.MonkeyPa
 
     assert h.start() is True
     assert h.stop() is True
-    assert h.pipeline_done.wait(timeout=1.0) is True
+    h.exit()
+    assert h.pipeline_done.is_set() is True
 
     errors = [e for e in h.events if e.get("event") == "error"]
     assert not any("continuous_partial_failure" in str(e.get("error", "")) for e in errors)
+
+
+def test_continuous_partial_failure_waits_past_pipeline_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deterministic interleaving guard: pipeline_done fires inside
+    run_postprocess_pipeline before deferred_errors are flushed to on_error.
+    Synchronizing on h.exit() establishes happens-before with on_error."""
+    worker = _finished_worker(segments=2, outcome="uncertain")
+    h = _continuous_controller(monkeypatch, worker)
+
+    observed_at_pipeline_done: list[dict[str, object]] = []
+    entered_pipeline = threading.Event()
+    release_pipeline = threading.Event()
+
+    def _gated_pipeline(context) -> None:  # noqa: ANN001
+        h.contexts.append(context)
+        entered_pipeline.set()
+        assert release_pipeline.wait(timeout=2.0) is True
+        observed_at_pipeline_done.extend(e for e in h.events if e.get("event") == "error")
+        h.pipeline_done.set()
+
+    monkeypatch.setattr("recordian.recording_controller.run_postprocess_pipeline", _gated_pipeline)
+
+    assert h.start() is True
+    assert h.stop() is True
+    assert entered_pipeline.wait(timeout=2.0) is True
+    release_pipeline.set()
+    assert h.pipeline_done.wait(timeout=2.0) is True
+    assert observed_at_pipeline_done == [], "deferred_errors must not flush before run_postprocess_pipeline returns"
+    h.exit()
+
+    errors = [e for e in h.events if e.get("event") == "error"]
+    assert any("continuous_partial_failure" in str(e.get("error", "")) for e in errors)
+    assert h.contexts[0].prefetched_commit_info is not None
+    assert h.contexts[0].prefetched_commit_info["committed"] is True
+    assert h.contexts[0].prefetched_commit_info["segments_committed"] == 2
+
+
+def test_timeout_with_committed_prefix_preserves_commit_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deterministic timeout guard: even if a continuous worker with committed
+    prefix segments is still alive at asr_timeout_s on a non-composition
+    committer, recording_controller must preserve prefetched_commit_info
+    instead of passing None alongside continuous_partial_failure."""
+    release = threading.Event()
+    worker_thread = threading.Thread(target=lambda: release.wait(timeout=5.0), daemon=True)
+    worker_thread.start()
+    try:
+        worker = _RealtimeASRWorkerHandle(
+            thread=worker_thread,
+            continuous=True,
+            cancel_event=threading.Event(),
+            # Keep cancel_session unset so the thread stays alive across is_alive().
+            cancel_session=None,
+        )
+        worker.segments_committed = 2
+        worker.outcome = "uncertain"
+        worker.commit_info = {
+            "backend": "fcitx",
+            "committed": True,
+            "detail": "continuous_prefix_kept;ime_stale",
+            "outcome": "committed",
+            "segments_committed": 2,
+        }
+
+        h = _continuous_controller(monkeypatch, worker)
+        h.args.asr_timeout_s = 0.01
+
+        assert h.start() is True
+        assert h.stop() is True
+        h.exit()
+        assert h.pipeline_done.is_set() is True
+
+        assert h.contexts[0].prefetched_commit_info is not None
+        assert h.contexts[0].prefetched_commit_info["committed"] is True
+        assert h.contexts[0].prefetched_commit_info["segments_committed"] == 2
+        assert h.contexts[0].prefetched_commit_info["outcome"] == "uncertain"
+        assert any("realtime_asr_timeout_prefix_kept" in str(e.get("message", "")) for e in h.events)
+        errors = [e for e in h.events if e.get("event") == "error"]
+        assert any("continuous_partial_failure" in str(e.get("error", "")) for e in errors)
+    finally:
+        release.set()
+        worker_thread.join(timeout=2.0)
 
 
 def test_wake_listening_tracks_recording_and_processing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
