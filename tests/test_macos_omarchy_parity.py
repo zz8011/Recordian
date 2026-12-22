@@ -563,6 +563,188 @@ class TestMacMenuOmarchyParity:
         assert handle.is_reload_pending() is False
         assert sm.last_text == "测试上屏文本"
 
+    def test_deferred_reload_runs_on_main_thread_and_retries_until_success(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """P1 regression: daemon thread must NEVER run controller.reload() synchronously."""
+        import threading
+
+        cfg_path = tmp_path / "hotkey.json"
+        cfg_path.write_text(json.dumps({"hotkey": "<ctrl_r>", "enable_text_refine": False}), encoding="utf-8")
+        perms = status_app.PermissionSnapshot(True, True, "authorized")
+        main_thread_id = threading.get_ident()
+        queued: list[tuple[object, str, object]] = []
+        reload_threads: list[int] = []
+        reload_results = iter([False, True])
+
+        class _QueuingNSObject:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            def init(self):
+                return self
+
+            def performSelectorOnMainThread_withObject_waitUntilDone_(self, sel, obj, _wait):
+                queued.append((self, sel, obj))
+
+        class _FakeMenu:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            def init(self):
+                return self
+
+            def setDelegate_(self, _d):
+                return None
+
+            def removeAllItems(self):
+                return None
+
+            def addItem_(self, _i):
+                return None
+
+        class _FakeItem(_FakeMenu):
+            @staticmethod
+            def separatorItem():
+                return _FakeItem()
+
+            def initWithTitle_action_keyEquivalent_(self, *_a):
+                return self
+
+            def setTarget_(self, _t):
+                return None
+
+            def setEnabled_(self, _e):
+                return None
+
+            def setSubmenu_(self, _s):
+                return None
+
+            def setState_(self, _s):
+                return None
+
+            def setRepresentedObject_(self, _o):
+                return None
+
+        def _fake_reload(*, permissions_granted: bool) -> bool:
+            assert permissions_granted is True
+            reload_threads.append(threading.get_ident())
+            return next(reload_results)
+
+        sm = status_app.StatusStateMachine(permissions=perms)
+        controller = SimpleNamespace(
+            is_running=lambda: True,
+            start=lambda: True,
+            stop=lambda: None,
+            reload=_fake_reload,
+        )
+        appkit = status_app._AppKitModules(
+            appkit=SimpleNamespace(NSMenu=_FakeMenu, NSMenuItem=_FakeItem, NSControlStateValueOn=1, NSControlStateValueOff=0),
+            foundation=SimpleNamespace(NSObject=_QueuingNSObject),
+            objc=SimpleNamespace(super=super),
+        )
+        handle = status_app.create_menu_delegate(
+            appkit=appkit,
+            state_machine=sm,
+            controller=controller,
+            status_item=SimpleNamespace(button=lambda: None, menu=lambda: _FakeMenu()),
+            loaded_images={},
+            config_path=cfg_path,
+            log_path=tmp_path / "app.log",
+            app=SimpleNamespace(terminate_=lambda *_a: None),
+            overlay_hud=overlay.NoOpOverlay(),
+            sound_player=SimpleNamespace(play=lambda *_a, **_k: True, close=lambda: None),
+        )
+        monkeypatch.setattr(status_app, "probe_permissions", lambda: perms)
+
+        # Enter recording state and toggle refine -> deferred reload armed.
+        handle.on_daemon_event({"event": "recording_started"})
+        handle.delegate.toggleTextRefine_(None)
+        assert handle.is_reload_pending() is True
+        assert reload_threads == []
+        queued.clear()
+
+        # Simulate daemon thread emitting "result": MUST NOT call reload synchronously on daemon thread.
+        def _daemon_emit() -> None:
+            handle.on_daemon_event({"event": "result", "result": {"text": "后台结果"}})
+
+        daemon = threading.Thread(target=_daemon_emit, name="fake-daemon")
+        daemon.start()
+        daemon.join(timeout=2.0)
+        assert reload_threads == []
+        assert handle.is_reload_pending() is True
+        assert any(sel == "flushPendingReload:" for _t, sel, _o in queued)
+
+        # First main-thread attempt returns False -> pending_reload MUST remain True (no silent drop).
+        for target, sel, obj in list(queued):
+            getattr(target, sel.replace(":", "_"))(obj)
+        queued.clear()
+        assert reload_threads == [main_thread_id]
+        assert handle.is_reload_pending() is True
+
+        # Subsequent main-thread pollTimer_ retry succeeds -> pending_reload clears cleanly.
+        handle.delegate.pollTimer_(None)
+        assert reload_threads == [main_thread_id, main_thread_id]
+        assert handle.is_reload_pending() is False
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["enable_text_refine"] is True
+
+    @pytest.mark.parametrize("terminal_event", ["error", "stopped"])
+    def test_off_cue_plays_once_on_recording_error_or_stopped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal_event: str
+    ) -> None:
+        """P2 regression: recording_started -> error/stopped must play off cue exactly once."""
+        perms = status_app.PermissionSnapshot(True, True, "authorized")
+        handle, _sm, _cfg, _events, sound_calls, _hud = _build_delegate(
+            monkeypatch, tmp_path, {"hotkey": "<ctrl_r>"}, perms
+        )
+        # Standalone terminal event without prior recording_started plays nothing.
+        handle.on_daemon_event({"event": terminal_event, "error": "idle boom"})
+        assert sound_calls == []
+
+        handle.on_daemon_event({"event": "recording_started"})
+        handle.on_daemon_event({"event": terminal_event, "error": "mic failed"})
+        # Trailing stopped after error must NOT double-chime.
+        handle.on_daemon_event({"event": "stopped"})
+        assert sound_calls == ["on", "off"]
+
+    def test_install_script_kickstart_logs_real_nonzero_exit_code(self, tmp_path: Path) -> None:
+        """P2 regression: never invert launchctl kickstart with `!` (which masks $? as 0)."""
+        import subprocess
+
+        script = (REPO_ROOT / "scripts" / "macos" / "install_app.sh").read_text(encoding="utf-8")
+        assert "if ! launchctl kickstart" not in script
+        start = script.index('if [[ "${SKIP_LOAD}" -eq 0 ]]; then')
+        end = script.index("\nfi\n", start) + len("\nfi\n")
+        snippet = script[start:end]
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_launchctl = fake_bin / "launchctl"
+        fake_launchctl.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "kickstart" ]]; then exit 37; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_launchctl.chmod(0o755)
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail\nSKIP_LOAD=0\nUID_NUM=501\nLAUNCHAGENT_PLIST=/tmp/a.plist\n'
+                'LAUNCHAGENT_LABEL=com.recordian.macos\n' + snippet,
+            ],
+            env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        assert "exit code 37" in proc.stderr
+        assert "exit code 0" not in proc.stderr
+
     def test_copy_and_confirm_last_text_actions(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         perms = status_app.PermissionSnapshot(True, True, "authorized")
         handle, _sm, cfg_path, _events, _sounds, _hud = _build_delegate(

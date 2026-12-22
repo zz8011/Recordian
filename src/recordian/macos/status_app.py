@@ -825,10 +825,13 @@ def create_menu_delegate(
     pending_reload = False
     off_cue_armed = False
 
-    def _schedule_refresh() -> None:
+    def _schedule_selector(selector: str) -> None:
         delegate = delegate_ref.get("delegate")
         if delegate is not None:
-            delegate.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUI:", None, False)
+            delegate.performSelectorOnMainThread_withObject_waitUntilDone_(selector, None, False)
+
+    def _schedule_refresh() -> None:
+        _schedule_selector("refreshUI:")
 
     def _play_cue(cue: str) -> None:
         try:
@@ -854,23 +857,31 @@ def create_menu_delegate(
         if not current_perms.recording_ready:
             return "saved"
         if controller.is_running():
-            controller.reload(permissions_granted=True)
-            pending_reload = False
-            return "reloaded"
+            reloaded = bool(controller.reload(permissions_granted=True))
+            pending_reload = not reloaded
+            return "reloaded" if reloaded else "deferred"
         pending_reload = False
         return "saved"
 
-    def _flush_pending_reload() -> None:
+    def _flush_pending_reload() -> bool:
+        """Execute a deferred reload strictly on the main thread; clear flag only on success."""
         nonlocal pending_reload
         if not pending_reload:
-            return
+            return False
         current_status, current_perms = state_machine.snapshot()
         if is_dictation_busy(current_status):
-            return
-        pending_reload = False
-        if current_perms.recording_ready and controller.is_running():
-            logger.info("听写已结束，执行延后的配置重载")
-            controller.reload(permissions_granted=True)
+            return False
+        if not current_perms.recording_ready or not controller.is_running():
+            # No live daemon to reload right now; next start reads updated config from disk.
+            pending_reload = False
+            return False
+        logger.info("听写已结束，在主线程执行延后的配置重载")
+        reloaded = bool(controller.reload(permissions_granted=True))
+        if reloaded:
+            pending_reload = False
+        else:
+            logger.warning("延后配置重载未成功启动（保留 pending_reload 等待下次主线程重试）")
+        return reloaded
 
     def _on_daemon_event(payload: dict[str, object]) -> None:
         nonlocal off_cue_armed
@@ -881,18 +892,18 @@ def create_menu_delegate(
         if event_name == "recording_started":
             off_cue_armed = True
             _play_cue("on")
-        elif event_name == "processing_started" and off_cue_armed:
+        elif event_name in {"processing_started", "error", "stopped"} and off_cue_armed:
             off_cue_armed = False
             _play_cue("off")
-        elif event_name in {"error", "stopped"}:
-            off_cue_armed = False
         if event_name == "audio_level":
             return
         error_msg = str(payload.get("error", "")) if event_name == "error" else ""
         text = _extract_event_text(event_name, payload)
         state_machine.handle_daemon_event(event_name, error=error_msg, text=text)
-        if event_name in {"ready", "result", "stopped"}:
-            _flush_pending_reload()
+        if event_name in {"ready", "result", "stopped"} and pending_reload:
+            # Never call controller.reload() synchronously inside the daemon thread:
+            # stop() skips joining current_thread() and start() sees it still alive.
+            _schedule_selector("flushPendingReload:")
         _schedule_refresh()
 
     def _request_mic_permission() -> str:
@@ -965,6 +976,10 @@ def create_menu_delegate(
                 target=self,
                 action_map=action_map,
             )
+
+        def flushPendingReload_(self, _sender: Any) -> None:
+            if _flush_pending_reload():
+                self.refreshUI_(None)
 
         def pollTimer_(self, _timer: Any) -> None:
             nonlocal mic_auto_requested
