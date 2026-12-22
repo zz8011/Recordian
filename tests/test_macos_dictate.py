@@ -858,7 +858,7 @@ class TestMicrophonePermissionRequest:
     def test_non_darwin_returns_false_without_crash(self) -> None:
         if sys.platform == "darwin":
             pytest.skip("negative test targets non-macOS CI")
-        assert permissions.request_microphone_permission() is False
+        assert permissions.request_microphone_permission() == permissions.MIC_REQUEST_UNAVAILABLE
 
     def test_in_flight_guard_blocks_stacked_prompts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(permissions.sys, "platform", "darwin")
@@ -875,9 +875,9 @@ class TestMicrophonePermissionRequest:
         monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "not_determined")
 
         seen: list[str] = []
-        assert permissions.request_microphone_permission(seen.append) is True
-        # 防重入：in-flight 期间第二次请求被拒绝，绝不无限连弹。
-        assert permissions.request_microphone_permission(seen.append) is False
+        assert permissions.request_microphone_permission(seen.append) == permissions.MIC_REQUEST_REQUESTED
+        # 防重入：in-flight 期间第二次请求返回 in_progress，绝不无限连弹。
+        assert permissions.request_microphone_permission(seen.append) == permissions.MIC_REQUEST_IN_PROGRESS
         assert len(calls) == 1
         assert calls[0][0] == "soun"
         # 模拟用户点「允许」：completion handler 回带 authorized，并释放 in-flight 锁。
@@ -885,7 +885,7 @@ class TestMicrophonePermissionRequest:
         monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "authorized")
         handler(True)  # type: ignore[operator]
         assert seen == ["authorized"]
-        assert permissions.request_microphone_permission(seen.append) is True
+        assert permissions.request_microphone_permission(seen.append) == permissions.MIC_REQUEST_REQUESTED
         # 收尾：完成最后一次请求的回调，释放 in-flight 锁，避免污染后续用例。
         calls[0][1](True)  # type: ignore[operator]
 
@@ -903,7 +903,7 @@ class TestMicrophonePermissionRequest:
                 return None
 
         monkeypatch.setitem(sys.modules, "AVFoundation", SimpleNamespace(AVCaptureDevice=_BoomDevice))
-        assert permissions.request_microphone_permission() is False
+        assert permissions.request_microphone_permission() == permissions.MIC_REQUEST_UNAVAILABLE
         # 异常后 in-flight 锁已释放：换正常实现可立即再弹，绝不永久卡死。
         monkeypatch.setitem(sys.modules, "AVFoundation", SimpleNamespace(AVCaptureDevice=_OkDevice))
-        assert permissions.request_microphone_permission() is True
+        assert permissions.request_microphone_permission() == permissions.MIC_REQUEST_REQUESTED

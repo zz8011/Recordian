@@ -109,6 +109,24 @@ def should_auto_request_mic(*, hotkey_ready: bool, microphone: str, auto_request
     return bool(hotkey_ready) and not auto_requested and microphone == "not_determined"
 
 
+def run_mic_permission_prompt(*, microphone: str, request: Callable[[], str]) -> str:
+    """「请求麦克风权限」菜单入口的统一行为（消灭死按钮变异）：
+
+    - ``not_determined``：先调用原生授权弹窗。成功发起（``requested``）或
+      正在请求中（``in_progress``）均返回 ``"prompted"``——绝不误跳系统设置；
+      不可用/失败（``unavailable``，如 venv 缺 ``pyobjc-framework-AVFoundation``）：
+      告警并**回退打开系统设置麦克风页**，返回 ``"settings"``。
+    - ``denied``/``restricted``/其他：直接打开系统设置，返回 ``"settings"``。
+    """
+    if microphone == "not_determined":
+        outcome = request()
+        if outcome in (permissions.MIC_REQUEST_REQUESTED, permissions.MIC_REQUEST_IN_PROGRESS):
+            return "prompted"
+        logger.warning("麦克风授权弹窗不可用（可能缺少 pyobjc-framework-AVFoundation），回退打开系统设置麦克风页")
+    permissions.open_privacy_settings("mic")
+    return "settings"
+
+
 @dataclass(frozen=True, slots=True)
 class ConfigSummary:
     hotkey: str = "<alt_r>"
@@ -432,45 +450,59 @@ def _bundle_icons_dir() -> Path | None:
     return None
 
 
-def _run_appkit_loop(
+@dataclass(frozen=True, slots=True)
+class _AppKitModules:
+    """Lazily imported PyObjC modules, injected so the delegate factory stays Linux-testable."""
+
+    appkit: Any
+    foundation: Any
+    objc: Any
+
+
+@dataclass(slots=True)
+class MenuDelegateHandle:
+    """Wiring surface of the native menu delegate, exposed for tests and the run loop."""
+
+    delegate: Any
+    delegate_ref: dict[str, Any]
+    on_daemon_event: Callable[[dict[str, object]], None]
+    request_shutdown: Callable[[], None]
+    request_mic_permission: Callable[[], str]
+    maybe_auto_request_mic: Callable[[PermissionSnapshot], None]
+
+
+def create_menu_delegate(
     *,
+    appkit: _AppKitModules,
+    state_machine: StatusStateMachine,
+    controller: InProcessDaemonController,
+    status_item: Any,
+    loaded_images: dict[str, Any],
     config_path: Path,
     log_path: Path,
-    daemon_args: list[str],
-    poll_interval_s: float,
-) -> int:
-    import AppKit  # type: ignore[import-not-found]
-    import Foundation  # type: ignore[import-not-found]
-    import objc  # type: ignore[import-not-found]
+    app: Any,
+) -> MenuDelegateHandle:
+    """Build the PyObjC ``NSStatusItem`` menu delegate.
 
-    icons_dir = _bundle_icons_dir()
-    loaded_images: dict[str, Any] = {}
-    if icons_dir is not None:
-        for state, icon_key in STATUS_ICON_KEYS.items():
-            icon_file = icons_dir / f"{icon_key}.png"
-            if icon_file.exists():
-                image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(icon_file))
-                if image is not None:
-                    image.setSize_(Foundation.NSMakeSize(18.0, 18.0))
-                    loaded_images[state] = image
+    The delegate class must subclass the *injected* ``Foundation.NSObject`` (PyObjC in
+    production, a stub in tests), so it is defined here rather than at module top level.
+    All behavior is driven through this factory to keep Linux CI able to exercise
+    ``pollTimer_`` / ``openMic_`` directly (kills poll/menu wiring mutants).
+    """
+    AppKit: Any = appkit.appkit
+    Foundation: Any = appkit.foundation
+    objc: Any = appkit.objc
 
-    app = AppKit.NSApplication.sharedApplication()
-    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
-
-    status_bar = AppKit.NSStatusBar.systemStatusBar()
-    status_item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
-
-    state_machine: StatusStateMachine
-    controller: InProcessDaemonController
     delegate_ref: dict[str, Any] = {}
     shutdown_requested = False
+    # 一次性自动弹窗标记：启动时 hotkey 未就绪会跳过首次弹窗，必须在 hotkey_ready
+    # 变为 True 且麦克风仍 not_determined 的轮询边沿上补弹一次（防重复连弹）。
+    mic_auto_requested = False
 
     def _schedule_refresh() -> None:
         delegate = delegate_ref.get("delegate")
         if delegate is not None:
-            delegate.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "refreshUI:", None, False
-            )
+            delegate.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUI:", None, False)
 
     def _on_daemon_event(payload: dict[str, object]) -> None:
         event_name = str(payload.get("event", ""))
@@ -479,39 +511,14 @@ def _run_appkit_loop(
             state_machine.handle_daemon_event(event_name, error=error_msg)
             _schedule_refresh()
 
-    controller = InProcessDaemonController(on_event=_on_daemon_event, daemon_args=daemon_args)
-
-    def _on_permissions_restored() -> None:
-        logger.info("TCC + microphone permissions granted; starting dictation daemon")
-        controller.reload(permissions_granted=True)
-        _schedule_refresh()
-
-    def _on_permissions_lost() -> None:
-        logger.warning("TCC/microphone permissions lost; pausing dictation daemon")
-        controller.stop()
-        _schedule_refresh()
-
-    def _request_mic_permission() -> bool:
+    def _request_mic_permission() -> str:
         """Trigger the native prompt once; completion lands on a background queue, so
         hop back to the main thread before touching UI or the daemon controller."""
 
         def _on_result(_status: str) -> None:
-            delegate = delegate_ref.get("delegate")
-            if delegate is not None:
-                delegate.performSelectorOnMainThread_withObject_waitUntilDone_("pollTimer:", None, False)
+            _schedule_refresh()
 
         return permissions.request_microphone_permission(_on_result)
-
-    # 一次性自动弹窗标记：启动时 hotkey 未就绪会跳过首次弹窗，必须在 hotkey_ready
-    # 变为 True 且麦克风仍 not_determined 的轮询边沿上补弹一次（防重复连弹）。
-    mic_auto_requested = False
-
-    initial_perms = probe_permissions()
-    state_machine = StatusStateMachine(
-        permissions=initial_perms,
-        on_permissions_restored=_on_permissions_restored,
-        on_permissions_lost=_on_permissions_lost,
-    )
 
     class _RecordianMenuDelegate(Foundation.NSObject):  # type: ignore[misc]
         def init(self) -> Any:
@@ -586,8 +593,15 @@ def _run_appkit_loop(
                 hotkey_ready=perms.hotkey_ready,
                 microphone=perms.microphone,
                 auto_requested=mic_auto_requested,
-            ) and _request_mic_permission():
+            ):
+                outcome = _request_mic_permission()
                 mic_auto_requested = True
+                if outcome == permissions.MIC_REQUEST_UNAVAILABLE:
+                    # 不可用/失败（非 in-flight）：标记本会话不再自动重试，杜绝每 2s 空转刷屏。
+                    logger.warning(
+                        "麦克风授权弹窗不可用（可能缺少 pyobjc-framework-AVFoundation）："
+                        "已停止自动重试，请安装 .[macos] 依赖或从菜单打开系统设置"
+                    )
             self.refreshUI_(None)
 
         def menuWillOpen_(self, _menu: Any) -> None:
@@ -602,10 +616,7 @@ def _run_appkit_loop(
 
         def openMic_(self, _sender: Any) -> None:
             perms = probe_permissions()
-            if perms.microphone == "not_determined":
-                _request_mic_permission()
-                return
-            permissions.open_privacy_settings("mic")
+            run_mic_permission_prompt(microphone=perms.microphone, request=_request_mic_permission)
 
         def openLogs_(self, _sender: Any) -> None:
             open_log_file(log_path)
@@ -631,23 +642,120 @@ def _run_appkit_loop(
     if delegate is None:
         raise RuntimeError("Failed to initialize _RecordianMenuDelegate")
     delegate_ref["delegate"] = delegate
+
+    def request_shutdown() -> None:
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    def maybe_auto_request_mic(perms: PermissionSnapshot) -> None:
+        """Startup-time auto prompt: macOS 麦克风列表不支持拖入 App，必须由 App 主动弹
+        一次原生授权框；用户点「允许」后 pollTimer 检测到 authorized 再自动拉起守护线程。
+        任何结果都只吃一次（in-flight / unavailable 也标记），unavailable 额外告警一次。"""
+        nonlocal mic_auto_requested
+        if mic_auto_requested or not perms.hotkey_ready or perms.microphone != "not_determined":
+            return
+        outcome = _request_mic_permission()
+        mic_auto_requested = True
+        if outcome == permissions.MIC_REQUEST_UNAVAILABLE:
+            logger.warning(
+                "麦克风授权弹窗不可用（可能缺少 pyobjc-framework-AVFoundation）："
+                "请安装 .[macos] 依赖，或从菜单打开系统设置麦克风页"
+            )
+
+    return MenuDelegateHandle(
+        delegate=delegate,
+        delegate_ref=delegate_ref,
+        on_daemon_event=_on_daemon_event,
+        request_shutdown=request_shutdown,
+        request_mic_permission=_request_mic_permission,
+        maybe_auto_request_mic=maybe_auto_request_mic,
+    )
+
+
+def _run_appkit_loop(
+    *,
+    config_path: Path,
+    log_path: Path,
+    daemon_args: list[str],
+    poll_interval_s: float,
+) -> int:
+    import AppKit  # type: ignore[import-not-found]
+    import Foundation  # type: ignore[import-not-found]
+    import objc  # type: ignore[import-not-found]
+
+    icons_dir = _bundle_icons_dir()
+    loaded_images: dict[str, Any] = {}
+    if icons_dir is not None:
+        for state, icon_key in STATUS_ICON_KEYS.items():
+            icon_file = icons_dir / f"{icon_key}.png"
+            if icon_file.exists():
+                image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(icon_file))
+                if image is not None:
+                    image.setSize_(Foundation.NSMakeSize(18.0, 18.0))
+                    loaded_images[state] = image
+
+    app = AppKit.NSApplication.sharedApplication()
+    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+
+    status_bar = AppKit.NSStatusBar.systemStatusBar()
+    status_item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+
+    handle_cell: dict[str, MenuDelegateHandle] = {}
+
+    def _schedule_refresh() -> None:
+        handle = handle_cell.get("handle")
+        delegate = handle.delegate_ref.get("delegate") if handle is not None else None
+        if delegate is not None:
+            delegate.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUI:", None, False)
+
+    def _on_daemon_event(payload: dict[str, object]) -> None:
+        handle = handle_cell.get("handle")
+        if handle is not None:
+            handle.on_daemon_event(payload)
+
+    controller = InProcessDaemonController(on_event=_on_daemon_event, daemon_args=daemon_args)
+
+    def _on_permissions_restored() -> None:
+        logger.info("TCC + microphone permissions granted; starting dictation daemon")
+        controller.reload(permissions_granted=True)
+        _schedule_refresh()
+
+    def _on_permissions_lost() -> None:
+        logger.warning("TCC/microphone permissions lost; pausing dictation daemon")
+        controller.stop()
+        _schedule_refresh()
+
+    initial_perms = probe_permissions()
+    state_machine = StatusStateMachine(
+        permissions=initial_perms,
+        on_permissions_restored=_on_permissions_restored,
+        on_permissions_lost=_on_permissions_lost,
+    )
+
+    handle = create_menu_delegate(
+        appkit=_AppKitModules(appkit=AppKit, foundation=Foundation, objc=objc),
+        state_machine=state_machine,
+        controller=controller,
+        status_item=status_item,
+        loaded_images=loaded_images,
+        config_path=config_path,
+        log_path=log_path,
+        app=app,
+    )
+    handle_cell["handle"] = handle
+    delegate = handle.delegate
     app.setDelegate_(delegate)
 
     def _signal_handler(_signum: int, _frame: Any) -> None:
         # Defer ObjC/controller shutdown to the main NSRunLoop timer instead of
         # invoking ObjC messaging from Python signal-handler context.
-        nonlocal shutdown_requested
-        shutdown_requested = True
+        handle_cell["handle"].request_shutdown()
 
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
     delegate.refreshUI_(None)
-    if initial_perms.hotkey_ready and initial_perms.microphone == "not_determined":
-        # macOS 麦克风列表不支持拖入 App：必须由 App 主动弹一次原生授权框，
-        # 用户点「允许」后 pollTimer 检测到 authorized 再自动拉起守护线程。
-        if _request_mic_permission():
-            mic_auto_requested = True
+    handle.maybe_auto_request_mic(initial_perms)
     if initial_perms.recording_ready:
         controller.start()
 

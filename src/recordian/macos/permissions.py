@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import subprocess
 import sys
 import threading
@@ -12,6 +13,8 @@ from collections.abc import Callable
 from typing import Any
 
 from . import objc_runtime
+
+logger = logging.getLogger(__name__)
 
 # Key → System Settings pane. Keys are the only values `open_privacy_settings` accepts,
 # so the URL handed to `open` can never be caller-controlled.
@@ -23,6 +26,12 @@ PRIVACY_SETTINGS_URLS = {
 }
 
 _MIC_STATUS = {0: "not_determined", 1: "restricted", 2: "denied", 3: "authorized"}
+
+# request_microphone_permission() 的三态返回：调用方必须能区分「正在请求中」
+# （in-flight，勿误跳系统设置）、「成功发起」与「不可用/异常失败」（须回退+停重试）。
+MIC_REQUEST_REQUESTED = "requested"
+MIC_REQUEST_IN_PROGRESS = "in_progress"
+MIC_REQUEST_UNAVAILABLE = "unavailable"
 
 # In-flight guard: macOS shows the prompt at most once per app, but a burst of
 # poll/menu clicks must never stack concurrent requestAccess calls.
@@ -49,26 +58,34 @@ def microphone_authorization_status() -> str:
     return _MIC_STATUS.get(int(status), "unknown")
 
 
-def request_microphone_permission(callback: Callable[[str], None] | None = None) -> bool:
+def request_microphone_permission(callback: Callable[[str], None] | None = None) -> str:
     """Trigger the native macOS microphone prompt via ``requestAccessForMediaType:completionHandler:``.
 
     The system settings microphone list cannot accept drag-and-drop apps; the app must
-    call this once while status is ``not_determined``. Safe on non-macOS / without PyObjC
-    (returns ``False`` and never raises). An in-flight guard prevents stacked prompts.
+    call this once while status is ``not_determined``. Returns a tristate string so callers
+    can distinguish ``MIC_REQUEST_REQUESTED`` (prompt shown) / ``MIC_REQUEST_IN_PROGRESS``
+    (already asking — never fall back to settings or double-prompt) / ``MIC_REQUEST_UNAVAILABLE``
+    (missing ``pyobjc-framework-AVFoundation`` or call failure — log + fallback + stop retrying).
 
     The completion handler fires on an arbitrary background queue — callers that touch
     UI must dispatch back to the main thread themselves.
     """
     global _mic_request_in_flight
     if sys.platform != "darwin":
-        return False
+        return MIC_REQUEST_UNAVAILABLE
     try:
         import AVFoundation  # type: ignore[import-not-found]
     except ImportError:
-        return False
+        # 静默失败会让菜单「请求麦克风权限」变成死按钮（App 卡死在
+        # permission_needed）：必须留下可诊断的告警日志。
+        logger.warning(
+            "缺少 pyobjc-framework-AVFoundation，无法弹出麦克风授权框："
+            "请在 macOS venv 中安装 macOS 依赖（uv pip install -e '.[macos]'）"
+        )
+        return MIC_REQUEST_UNAVAILABLE
     with _mic_request_lock:
         if _mic_request_in_flight:
-            return False
+            return MIC_REQUEST_IN_PROGRESS
         _mic_request_in_flight = True
 
     def _done(granted: Any) -> None:
@@ -83,11 +100,12 @@ def request_microphone_permission(callback: Callable[[str], None] | None = None)
 
     try:
         AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_("soun", _done)
-    except Exception:  # noqa: BLE001 - a failed prompt must not crash the menu-bar app
+    except Exception as exc:  # noqa: BLE001 - a failed prompt must not crash the menu-bar app
+        logger.warning("麦克风授权弹窗调用失败：%s", exc)
         with _mic_request_lock:
             _mic_request_in_flight = False
-        return False
-    return True
+        return MIC_REQUEST_UNAVAILABLE
+    return MIC_REQUEST_REQUESTED
 
 
 def accessibility_trusted() -> bool:

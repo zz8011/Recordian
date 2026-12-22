@@ -261,7 +261,12 @@ static int load_runtime_config(const char *bundle_root, RuntimeConfig *cfg) {
  * hides Homebrew binaries (ffmpeg, osascript companions, ...). Deterministically merge
  * the absolute standard + Homebrew directories into PATH before Python starts so
  * shutil.which("ffmpeg") works identically for GUI and terminal launches.
- * Only fixed absolute entries are ever added; nothing caller-controlled is injected.
+ *
+ * The inherited PATH is copied segment-by-segment, keeping ONLY non-empty absolute
+ * entries: empty segments (leading/trailing/double ':') would be read as the current
+ * working directory by POSIX execvp/shutil.which and let a stray ./ffmpeg win, and
+ * relative segments are caller-controlled. A separator ':' is written only when
+ * `used > 0`, so the result never starts with ':' and never contains '::'.
  */
 static void ensure_homebrew_path(void) {
     static const char *wanted[] = {
@@ -277,50 +282,78 @@ static void ensure_homebrew_path(void) {
     size_t used = 0;
     int overflow = 0;
 
-    if (existing != NULL && existing[0] == '/') {
-        size_t len = strlen(existing);
-        if (len < sizeof(merged)) {
-            memcpy(merged, existing, len);
-            used = len;
-        } else {
-            overflow = 1;
-        }
-    }
-
-    if (!overflow) {
-        for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
-            const char *dir = wanted[i];
-            size_t dlen = strlen(dir);
-            /* Skip when the directory is already a PATH entry (prefix, infix or exact). */
-            const char *cursor = merged;
-            int present = 0;
-            while (!present && cursor < merged + used) {
-                const char *end = memchr(cursor, ':', (size_t)(merged + used - cursor));
-                size_t elen = end ? (size_t)(end - cursor) : (size_t)(merged + used - cursor);
-                if (elen == dlen && memcmp(cursor, dir, dlen) == 0) {
-                    present = 1;
+    if (existing != NULL) {
+        const char *cursor = existing;
+        while (*cursor != '\0' && !overflow) {
+            const char *end = strchr(cursor, ':');
+            size_t elen = end ? (size_t)(end - cursor) : strlen(cursor);
+            /* Keep only non-empty absolute segments; drop empties and anything relative. */
+            if (elen > 0 && cursor[0] == '/') {
+                /* De-duplicate against segments already copied into merged. */
+                const char *scan = merged;
+                int duplicate = 0;
+                while (!duplicate && scan < merged + used) {
+                    const char *send = memchr(scan, ':', (size_t)(merged + used - scan));
+                    size_t slen = send ? (size_t)(send - scan) : (size_t)(merged + used - scan);
+                    if (slen == elen && memcmp(scan, cursor, elen) == 0) {
+                        duplicate = 1;
+                    }
+                    scan = send ? send + 1 : merged + used;
                 }
-                cursor = end ? end + 1 : merged + used;
+                if (!duplicate) {
+                    size_t sep = used > 0 ? 1 : 0;
+                    if (used + sep + elen >= sizeof(merged)) {
+                        overflow = 1;
+                        break;
+                    }
+                    if (sep) {
+                        merged[used++] = ':';
+                    }
+                    memcpy(merged + used, cursor, elen);
+                    used += elen;
+                }
             }
-            if (present) {
-                continue;
-            }
-            /* Never emit a leading ':' (empty first segment == current directory) or '::'. */
-            size_t sep = used > 0 ? 1 : 0;
-            if (used + sep + dlen >= sizeof(merged)) {
-                overflow = 1;
-                break;
-            }
-            if (sep) {
-                merged[used++] = ':';
-            }
-            memcpy(merged + used, dir, dlen);
-            used += dlen;
+            cursor = end ? end + 1 : existing + strlen(existing);
         }
     }
 
-    if (overflow || used == 0) {
-        /* Unusable/absent PATH: fall back to the safe absolute baseline. */
+    if (overflow) {
+        /* Inherited PATH unusable: fall back to the safe absolute baseline. */
+        setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        const char *dir = wanted[i];
+        size_t dlen = strlen(dir);
+        /* Skip when the directory is already a PATH entry (prefix, infix or exact). */
+        const char *cursor = merged;
+        int present = 0;
+        while (!present && cursor < merged + used) {
+            const char *end = memchr(cursor, ':', (size_t)(merged + used - cursor));
+            size_t elen = end ? (size_t)(end - cursor) : (size_t)(merged + used - cursor);
+            if (elen == dlen && memcmp(cursor, dir, dlen) == 0) {
+                present = 1;
+            }
+            cursor = end ? end + 1 : merged + used;
+        }
+        if (present) {
+            continue;
+        }
+        /* used == 0 here means merged has no trailing ':'; write one only when non-empty. */
+        if (used + (used > 0 ? 1 : 0) + dlen >= sizeof(merged)) {
+            setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
+            return;
+        }
+        if (used > 0) {
+            merged[used++] = ':';
+        }
+        memcpy(merged + used, dir, dlen);
+        used += dlen;
+    }
+
+    if (used == 0) {
+        /* No inherited PATH at all: safe absolute baseline. */
         setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
         return;
     }
