@@ -189,6 +189,106 @@ class TestPermissionStateMachineAndMenu:
         assert "app.setDelegate_(delegate)" in src
         assert "def applicationWillTerminate_(" in src
 
+    def test_pyobjc13_init_and_selector_compatibility_static(self) -> None:
+        """Guard against PyObjC 13.1 NSObject.init(self) TypeError and BadPrototypeError."""
+        import ast
+
+        src = (REPO_ROOT / "src" / "recordian" / "macos" / "status_app.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        assert not any(
+            isinstance(n, ast.Import) and any(a.name in {"objc", "AppKit", "Foundation"} for a in n.names)
+            for n in tree.body
+        ), "PyObjC modules must remain lazily imported for Linux/CI safety"
+        nodes = list(ast.walk(tree))
+        for n in nodes:
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "init":
+                o = n.func.value
+                assert not (isinstance(o, ast.Name) and o.id == "NSObject")
+                assert not (isinstance(o, ast.Attribute) and o.attr == "NSObject" and isinstance(o.value, ast.Name) and o.value.id == "Foundation")
+
+        cls = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "_RecordianMenuDelegate")
+        init_fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "init")
+        assert any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "init"
+            and isinstance(n.func.value, ast.Call) and isinstance(n.func.value.func, ast.Attribute)
+            and n.func.value.func.attr == "super" and isinstance(n.func.value.func.value, ast.Name) and n.func.value.func.value.id == "objc"
+            for n in ast.walk(init_fn)
+        )
+
+        selectors: dict[str, int] = {}
+        for fn in (m for m in cls.body if isinstance(m, ast.FunctionDef)):
+            if any(isinstance(d, ast.Attribute) and d.attr == "python_method" for d in fn.decorator_list):
+                continue
+            assert not fn.name.startswith("_"), f"Helper {fn.name} requires @objc.python_method"
+            assert fn.name.count("_") == len(fn.args.args) - 1, f"Bad selector arity: {fn.name}"
+            selectors[fn.name.replace("_", ":")] = len(fn.args.args) - 1
+
+        referenced: list[str] = []
+        for n in nodes:
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                idx = {"performSelectorOnMainThread_withObject_waitUntilDone_": 0,
+                       "scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_": 2}.get(n.func.attr)
+                if idx is not None and len(n.args) > idx and isinstance(arg := n.args[idx], ast.Constant):
+                    referenced.append(str(arg.value))
+            elif isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "action_map" for t in n.targets):
+                assert isinstance(n.value, ast.Dict)
+                referenced.extend(str(v.value) for v in n.value.values if isinstance(v, ast.Constant))
+        assert referenced and all(s in selectors and s.count(":") == selectors[s] for s in referenced)
+
+        sig_fn = next(n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "_signal_handler")
+        assert not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "performSelectorOnMainThread_withObject_waitUntilDone_"
+            for n in ast.walk(sig_fn)
+        )
+
+    def test_run_appkit_loop_uses_objc_super_and_defers_signal_shutdown(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Simulate PyObjC 13.1 rejecting NSObject.init(self) and verify deferred signal shutdown."""
+        from types import SimpleNamespace
+
+        events: list[str] = []
+        handlers: dict[int, object] = {}
+        timer: dict[str, object] = {}
+
+        class _FakeNSObject:
+            alloc = classmethod(lambda cls: object.__new__(cls))
+            def init(self): raise TypeError("Need 0 arguments, got 1")
+
+        class _FakeMenu:
+            alloc = classmethod(lambda cls: cls())
+            init = lambda self: self  # noqa: E731
+            setDelegate_ = removeAllItems = addItem_ = lambda self, *_a: None  # noqa: E731
+
+        class _FakeItem(_FakeMenu):
+            separatorItem = staticmethod(lambda: _FakeItem())
+            initWithTitle_action_keyEquivalent_ = lambda self, *_a: self  # noqa: E731
+            setTarget_ = setEnabled_ = lambda self, *_a: None  # noqa: E731
+
+        def _fake_super_init(obj: object) -> object:
+            events.append("objc.super.init")
+            return obj
+
+        def _fake_run() -> None:
+            handlers[15](15, None)  # type: ignore[operator]
+            assert "app.terminate" not in events
+            getattr(timer["target"], str(timer["sel"]).replace(":", "_"))(None)
+
+        btn = SimpleNamespace(setImage_=lambda *_: None, setTitle_=lambda *_: None, setToolTip_=lambda *_: None)
+        si = SimpleNamespace(_menu=None, button=lambda: btn)
+        si.menu, si.setMenu_ = (lambda: si._menu), (lambda m: setattr(si, "_menu", m))
+        fake_app = SimpleNamespace(setActivationPolicy_=lambda _p: None, setDelegate_=lambda d: timer.update(delegate=d), terminate_=lambda _s: events.append("app.terminate"), run=_fake_run)
+        fake_timer = SimpleNamespace(invalidate=lambda: events.append("timer.invalidate"))
+        monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(NSObject=_FakeNSObject, NSMakeSize=lambda w, h: (w, h), NSTimer=SimpleNamespace(scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_=lambda _i, t, s, _u, _r: timer.update(target=t, sel=s) or fake_timer)))
+        monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSApplication=SimpleNamespace(sharedApplication=lambda: fake_app), NSApplicationActivationPolicyAccessory=1, NSStatusBar=SimpleNamespace(systemStatusBar=lambda: SimpleNamespace(statusItemWithLength_=lambda _l: si)), NSVariableStatusItemLength=-1, NSMenu=_FakeMenu, NSMenuItem=_FakeItem))
+        monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(super=lambda _c, o: SimpleNamespace(init=lambda: _fake_super_init(o))))
+        monkeypatch.setattr(status_app.signal, "signal", lambda sig, fn: handlers.__setitem__(int(sig), fn))
+        monkeypatch.setattr(status_app, "probe_permissions", lambda: status_app.PermissionSnapshot(False, False, "denied"))
+        monkeypatch.delenv("RECORDIAN_APP_BUNDLE", raising=False)
+        assert status_app._run_appkit_loop(config_path=tmp_path / "hotkey.json", log_path=tmp_path / "app.log", daemon_args=[], poll_interval_s=2.0) == 0
+        assert events == ["objc.super.init", "app.terminate", "timer.invalidate"]
+
     @pytest.mark.parametrize(
         ("ax", "im"),
         [

@@ -415,6 +415,7 @@ def _run_appkit_loop(
 ) -> int:
     import AppKit  # type: ignore[import-not-found]
     import Foundation  # type: ignore[import-not-found]
+    import objc  # type: ignore[import-not-found]
 
     icons_dir = _bundle_icons_dir()
     loaded_images: dict[str, Any] = {}
@@ -436,6 +437,7 @@ def _run_appkit_loop(
     state_machine: StatusStateMachine
     controller: InProcessDaemonController
     delegate_ref: dict[str, Any] = {}
+    shutdown_requested = False
 
     def _schedule_refresh() -> None:
         delegate = delegate_ref.get("delegate")
@@ -472,7 +474,9 @@ def _run_appkit_loop(
 
     class _RecordianMenuDelegate(Foundation.NSObject):  # type: ignore[misc]
         def init(self) -> Any:
-            self = Foundation.NSObject.init(self)
+            # PyObjC 13 rejects direct Foundation.NSObject.init(self) with TypeError;
+            # objc.super is required when chaining NSObject initializers.
+            self = objc.super(_RecordianMenuDelegate, self).init()
             if self is None:
                 return None
             return self
@@ -531,6 +535,9 @@ def _run_appkit_loop(
                 menu.addItem_(item)
 
         def pollTimer_(self, _timer: Any) -> None:
+            if shutdown_requested:
+                self.shutdownFromSignal_(None)
+                return
             state_machine.update_permissions(probe_permissions())
             self.refreshUI_(None)
 
@@ -568,13 +575,16 @@ def _run_appkit_loop(
             app.terminate_(None)
 
     delegate = _RecordianMenuDelegate.alloc().init()
+    if delegate is None:
+        raise RuntimeError("Failed to initialize _RecordianMenuDelegate")
     delegate_ref["delegate"] = delegate
     app.setDelegate_(delegate)
 
     def _signal_handler(_signum: int, _frame: Any) -> None:
-        delegate.performSelectorOnMainThread_withObject_waitUntilDone_(
-            "shutdownFromSignal:", None, False
-        )
+        # Defer ObjC/controller shutdown to the main NSRunLoop timer instead of
+        # invoking ObjC messaging from Python signal-handler context.
+        nonlocal shutdown_requested
+        shutdown_requested = True
 
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
@@ -608,8 +618,9 @@ def run_status_app(
     try:
         import AppKit  # noqa: F401  # type: ignore[import-not-found]
         import Foundation  # noqa: F401  # type: ignore[import-not-found]
+        import objc  # noqa: F401  # type: ignore[import-not-found]
     except ImportError as exc:
-        print(f"无法启动原生菜单栏应用：缺少 PyObjC AppKit/Foundation ({exc})", file=sys.stderr)
+        print(f"无法启动原生菜单栏应用：缺少 PyObjC AppKit/Foundation/objc ({exc})", file=sys.stderr)
         return 1
     return _run_appkit_loop(
         config_path=(config_path or DEFAULT_CONFIG_PATH).expanduser(),
