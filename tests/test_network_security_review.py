@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import logging
+import select
 import socket
 import ssl
 import subprocess
@@ -838,6 +839,86 @@ def _read_to_close(sock):
     return bytes(result)
 
 
+def _drip_and_read_to_close(sockets, *, interval=0.04):
+    """Drip 1 byte periodically and read until EOF on one thread.
+
+    ssl.SSLSocket wraps a non-thread-safe OpenSSL SSL* state machine, so
+    concurrent sendall()/recv() from two threads triggers
+    SSL_R_CALLED_A_FUNCTION_YOU_SHOULD_NOT_CALL.
+    """
+    original_timeouts = [sock.gettimeout() for sock in sockets]
+    replies = [bytearray() for _ in sockets]
+    recv_open = [True] * len(sockets)
+    send_open = [True] * len(sockets)
+    now = time.monotonic()
+    idle_deadlines = [None if timeout is None else now + timeout for timeout in original_timeouts]
+    next_drip = now + interval
+    try:
+        for sock in sockets:
+            sock.setblocking(False)
+        while any(recv_open):
+            now = time.monotonic()
+            # OpenSSL can hold decrypted bytes in its buffer even when the fd is not readable.
+            pending = [
+                sock
+                for i, sock in enumerate(sockets)
+                if recv_open[i] and isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+            ]
+            if pending:
+                ready = pending
+            else:
+                wait_until = next_drip
+                for i, deadline in enumerate(idle_deadlines):
+                    if recv_open[i] and deadline is not None:
+                        wait_until = min(wait_until, deadline)
+                readable = [sock for i, sock in enumerate(sockets) if recv_open[i]]
+                ready, _, _ = select.select(readable, [], [], max(0.0, wait_until - now))
+
+            ready_set = set(ready)
+            now = time.monotonic()
+            # Drain reads before sending so a server-sent 408/EOF is consumed before another drip
+            # write can trigger a TCP RST on a closing connection.
+            for i, sock in enumerate(sockets):
+                if not recv_open[i] or sock not in ready_set:
+                    continue
+                while True:
+                    try:
+                        data = sock.recv(4096)
+                    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                        break
+                    except (ConnectionError, ssl.SSLEOFError):
+                        recv_open[i] = send_open[i] = False
+                        break
+                    if not data:
+                        recv_open[i] = send_open[i] = False
+                        break
+                    replies[i].extend(data)
+                    if original_timeouts[i] is not None:
+                        idle_deadlines[i] = now + original_timeouts[i]
+
+            now = time.monotonic()
+            for i, deadline in enumerate(idle_deadlines):
+                if recv_open[i] and deadline is not None and now >= deadline:
+                    raise TimeoutError("timed out")
+
+            if any(recv_open) and now >= next_drip:
+                for i, sock in enumerate(sockets):
+                    if not (recv_open[i] and send_open[i]):
+                        continue
+                    try:
+                        if sock.send(b"x") == 0:
+                            send_open[i] = False
+                    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                        continue
+                    except (ConnectionError, ssl.SSLEOFError):
+                        send_open[i] = False
+                next_drip = now + interval
+    finally:
+        for sock, timeout in zip(sockets, original_timeouts, strict=True):
+            sock.settimeout(timeout)
+    return [bytes(reply) for reply in replies]
+
+
 @pytest.mark.parametrize("encrypted", [False, True])
 @pytest.mark.parametrize("phase", ["headers", "body", "chunked"])
 def test_http_absolute_receive_deadline_releases_eight_dripping_workers(
@@ -849,7 +930,6 @@ def test_http_absolute_receive_deadline_releases_eight_dripping_workers(
     app, complete = transport_app
     certificate = certificates[0] if encrypted else None
     sockets = []
-    stop = threading.Event()
     with _flask_tls_server(app, certificate, receive_timeout=0.6) as server:
         from contextlib import ExitStack
 
@@ -866,22 +946,8 @@ def test_http_absolute_receive_deadline_releases_eight_dripping_workers(
                         b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3e7\r\nx"
                     )
 
-            def drip():
-                while not stop.wait(0.04):
-                    for sock in sockets:
-                        try:
-                            sock.sendall(b"x")
-                        except OSError:
-                            pass
-
-            sender = threading.Thread(target=drip)
             started = time.monotonic()
-            sender.start()
-            try:
-                replies = [_read_to_close(sock) for sock in sockets]
-            finally:
-                stop.set()
-                sender.join(timeout=2)
+            replies = _drip_and_read_to_close(sockets)
             assert time.monotonic() - started < 1.5, "drips reset the header/body receive deadline"
             assert complete == []
             if phase != "headers":
@@ -975,31 +1041,16 @@ def test_http_receive_deadline_does_not_limit_inference_after_body_complete(cert
 def test_http_headers_and_body_share_one_receive_deadline(transport_app, certificates, encrypted):
     app, complete = transport_app
     certificate = certificates[0] if encrypted else None
-    stop = threading.Event()
     with _flask_tls_server(app, certificate, receive_timeout=0.6) as server:
         with _wire_socket(server, certificate) as sock:
             started = time.monotonic()
             sock.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\n")
-            stop.wait(0.4)
+            time.sleep(0.4)
             sock.sendall(b"Content-Length: 999\r\n\r\nx")
-
-            def drip():
-                while not stop.wait(0.04):
-                    try:
-                        sock.sendall(b"x")
-                    except OSError:
-                        return
-
-            sender = threading.Thread(target=drip)
-            sender.start()
-            try:
-                response = _read_to_close(sock)
-                assert b"408" in response
-                assert time.monotonic() - started < 0.85, "headers reset the body receive budget"
-                assert complete == []
-            finally:
-                stop.set()
-                sender.join(timeout=2)
+            (response,) = _drip_and_read_to_close([sock])
+            assert b"408" in response
+            assert time.monotonic() - started < 0.85, "headers reset the body receive budget"
+            assert complete == []
 
 
 def test_http_fragmented_tls_handshake_has_absolute_deadline(transport_app, certificates):
