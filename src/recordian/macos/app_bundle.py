@@ -238,27 +238,47 @@ def select_signing_identity(
     )
 
 
+def build_entitlements_plist() -> dict[str, bool]:
+    """Minimal Hardened Runtime entitlements for ``Recordian.app``.
+
+    Enables ``dlopen()`` of ``.venv`` ``libpython`` and PyObjC extensions plus mic input,
+    while deliberately omitting ``com.apple.security.cs.allow-dyld-environment-variables``
+    to block ``DYLD_*`` injection into the TCC-trusted process.
+    """
+    return {
+        "com.apple.security.cs.disable-library-validation": True,
+        "com.apple.security.device.audio-input": True,
+    }
+
+
 def build_codesign_command(
     app_path: Path,
     *,
     identity: str,
     bundle_identifier: str = BUNDLE_IDENTIFIER,
+    entitlements_path: Path | None = None,
+    hardened_runtime: bool | None = None,
 ) -> list[str]:
-    """Construct ``codesign`` args compatible with ``dlopen`` of external venv ``libpython``.
+    """Construct ``codesign`` args with Hardened Runtime + minimal entitlements for stable certs.
 
-    Deliberately omits ``--options runtime`` so Hardened Runtime library validation does not
-    block ``dlopen`` of ``.venv`` ``libpython3.12.dylib`` and PyObjC extension modules.
+    Non-ad-hoc builds enable ``--options runtime`` with ``--entitlements`` so ``dlopen`` of
+    ``.venv`` ``libpython3.12.dylib`` works while ``DYLD_*`` injection remains blocked.
     """
-    return [
+    use_runtime = (identity != "-") if hardened_runtime is None else hardened_runtime
+    cmd = [
         "codesign",
         "--force",
         "--sign",
         identity,
         "--identifier",
         bundle_identifier,
-        "--timestamp=none",
-        str(app_path),
     ]
+    if use_runtime:
+        cmd.extend(["--options", "runtime"])
+        if entitlements_path is not None:
+            cmd.extend(["--entitlements", str(entitlements_path)])
+    cmd.extend(["--timestamp=none", str(app_path)])
+    return cmd
 
 
 def build_verify_commands(app_path: Path) -> list[list[str]]:
@@ -429,7 +449,9 @@ def assemble_app_bundle(
     allow_adhoc: bool = False,
 ) -> tuple[Path, SigningSelection | None]:
     """Assemble and optionally sign ``Recordian.app`` cleanly."""
-    venv_python = venv_python.expanduser().resolve()
+    # Preserve symlink path (e.g. .venv/bin/python -> base interpreter) so PEP 405
+    # pyvenv.cfg discovery succeeds when recordian_launcher sets PyConfig.program_name.
+    venv_python = Path(os.path.abspath(venv_python.expanduser()))
     if not venv_python.exists():
         raise BundleBuildError(f"找不到 venv Python：{venv_python}")
 
@@ -493,16 +515,27 @@ def assemble_app_bundle(
         python_include=python_include,
     )
 
-    # 5. Stable codesign + verification
+    # 5. Stable codesign (Hardened Runtime + minimal entitlements for non-ad-hoc) + verification
     if sign and signing is not None:
         if not shutil.which("codesign"):
             raise BundleBuildError("未找到 codesign 工具")
         if signing.warning:
             print(signing.warning, file=sys.stderr)
-        cmd = build_codesign_command(output_app, identity=signing.identity)
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise BundleBuildError(f"codesign 签名失败：{proc.stderr.strip() or proc.stdout.strip()}")
+        with tempfile.TemporaryDirectory(prefix="recordian-entitlements-") as ent_tmp:
+            ent_path: Path | None = None
+            if not signing.is_adhoc:
+                ent_path = Path(ent_tmp) / "entitlements.plist"
+                with ent_path.open("wb") as handle:
+                    plistlib.dump(build_entitlements_plist(), handle)
+            cmd = build_codesign_command(
+                output_app,
+                identity=signing.identity,
+                entitlements_path=ent_path,
+                hardened_runtime=not signing.is_adhoc,
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise BundleBuildError(f"codesign 签名失败：{proc.stderr.strip() or proc.stdout.strip()}")
         for verify_cmd in build_verify_commands(output_app):
             vproc = subprocess.run(verify_cmd, capture_output=True, text=True, check=False)
             if vproc.returncode != 0:

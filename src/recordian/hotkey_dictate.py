@@ -840,6 +840,10 @@ def _run_daemon_loop(
                 time.sleep(0.1)
             listener.stop()
 
+    # Drain in-flight recording/postprocessing when stopped externally (e.g. app quit/reload).
+    if not stop_event.is_set():
+        exit_daemon()
+
     if voice_wake_service is not None:
         voice_wake_service.stop()
     if annotation_overlay_state is not None:

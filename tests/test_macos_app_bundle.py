@@ -112,11 +112,28 @@ class TestSigningIdentitySelection:
         sel = app_bundle.select_signing_identity(available_identities=[], allow_adhoc=True)
         assert sel.identity == "-" and sel.is_adhoc is True and "WARNING" in sel.warning
 
-    def test_codesign_command_omits_hardened_runtime_for_dlopen(self) -> None:
-        cmd = app_bundle.build_codesign_command(Path("/Applications/Recordian.app"), identity="Folia Local Sign")
+    def test_codesign_command_uses_hardened_runtime_and_minimal_entitlements(self) -> None:
+        ent = app_bundle.build_entitlements_plist()
+        assert ent["com.apple.security.cs.disable-library-validation"] is True
+        assert ent["com.apple.security.device.audio-input"] is True
+        # DYLD_* injection MUST remain blocked.
+        assert "com.apple.security.cs.allow-dyld-environment-variables" not in ent
+
+        ent_path = Path("/tmp/entitlements.plist")
+        cmd = app_bundle.build_codesign_command(
+            Path("/Applications/Recordian.app"),
+            identity="Folia Local Sign",
+            entitlements_path=ent_path,
+        )
         assert cmd[:4] == ["codesign", "--force", "--sign", "Folia Local Sign"]
         assert "--identifier" in cmd and cmd[cmd.index("--identifier") + 1] == "com.zz8011.recordian"
-        assert "--options" not in cmd and "runtime" not in cmd
+        assert "--options" in cmd and cmd[cmd.index("--options") + 1] == "runtime"
+        assert "--entitlements" in cmd and cmd[cmd.index("--entitlements") + 1] == str(ent_path)
+
+        # Ad-hoc builds omit Hardened Runtime & entitlements.
+        adhoc_cmd = app_bundle.build_codesign_command(Path("/Applications/Recordian.app"), identity="-")
+        assert "--options" not in adhoc_cmd and "--entitlements" not in adhoc_cmd
+
         verify_cmds = app_bundle.build_verify_commands(Path("/Applications/Recordian.app"))
         assert verify_cmds[0] == ["codesign", "-dv", "--verbose=4", "/Applications/Recordian.app"]
         assert verify_cmds[1] == ["codesign", "--verify", "--deep", "--strict", "/Applications/Recordian.app"]
@@ -132,8 +149,45 @@ class TestPermissionStateMachineAndMenu:
         assert sm.handle_daemon_event("processing_started") == status_app.STATUS_TRANSCRIBING
         assert sm.handle_daemon_event("result") == status_app.STATUS_READY
         assert sm.handle_daemon_event("recording_started") == status_app.STATUS_RECORDING
-        assert sm.handle_daemon_event("error") == status_app.STATUS_READY
-        assert sm.handle_daemon_event("stopped") == status_app.STATUS_READY
+        # Error and stopped MUST NOT masquerade as STATUS_READY (P1-3).
+        assert sm.handle_daemon_event("error", error="lock busy") == status_app.STATUS_ERROR
+        assert sm.last_error == "lock busy"
+        # Trailing "stopped" emitted by daemon finally must preserve STATUS_ERROR.
+        assert sm.handle_daemon_event("stopped") == status_app.STATUS_ERROR
+        assert sm.last_error == "lock busy"
+        # Reload recovery clears error back to READY.
+        assert sm.handle_daemon_event("ready") == status_app.STATUS_READY
+        assert sm.last_error == ""
+        # Clean stop without prior error enters STATUS_STOPPED (never STATUS_READY).
+        assert sm.handle_daemon_event("stopped") == status_app.STATUS_STOPPED
+
+    def test_error_and_stopped_menu_rendering(self) -> None:
+        perms = status_app.PermissionSnapshot(accessibility=True, input_monitoring=True, microphone="authorized")
+        summary = status_app.ConfigSummary(hotkey="<alt_r>", toggle_hotkey="<cmd_r>")
+        err_items = status_app.build_menu_items(
+            status=status_app.STATUS_ERROR,
+            perms=perms,
+            summary=summary,
+            error_detail="hotkey_dictate already running",
+        )
+        err_titles = [item.title for item in err_items if item.kind == "info"]
+        assert any("异常" in t for t in err_titles)
+        assert any("hotkey_dictate already running" in t for t in err_titles)
+        assert not any("就绪" in t for t in err_titles)
+
+        stopped_items = status_app.build_menu_items(
+            status=status_app.STATUS_STOPPED,
+            perms=perms,
+            summary=summary,
+        )
+        stopped_titles = [item.title for item in stopped_items if item.kind == "info"]
+        assert any("已停止" in t for t in stopped_titles)
+        assert not any("就绪" in t for t in stopped_titles)
+
+    def test_appkit_delegate_and_terminate_hook_wired(self) -> None:
+        src = (REPO_ROOT / "src" / "recordian" / "macos" / "status_app.py").read_text(encoding="utf-8")
+        assert "app.setDelegate_(delegate)" in src
+        assert "def applicationWillTerminate_(" in src
 
     @pytest.mark.parametrize(
         ("ax", "im"),
@@ -285,6 +339,71 @@ class TestInProcessDaemonController:
         assert ctrl.is_running() is False
         assert runs == 2 and "ready" in events and "stopped" in events
 
+    def test_nonzero_system_exit_reports_error_and_not_ready(self) -> None:
+        sm = status_app.StatusStateMachine(
+            permissions=status_app.PermissionSnapshot(accessibility=True, input_monitoring=True, microphone="authorized")
+        )
+        done = threading.Event()
+
+        def _on_event(payload: dict[str, object]) -> None:
+            name = str(payload.get("event", ""))
+            sm.handle_daemon_event(name, error=str(payload.get("error", "")))
+            if name == "stopped":
+                done.set()
+
+        def _conflict_runner(**_kwargs) -> None:
+            raise SystemExit(1)
+
+        ctrl = status_app.InProcessDaemonController(on_event=_on_event, runner=_conflict_runner)
+        assert ctrl.start() is True
+        assert done.wait(timeout=2.0)
+        ctrl.stop()
+        assert sm.status == status_app.STATUS_ERROR
+        assert "exit=1" in sm.last_error
+
+    def test_external_stop_event_drains_via_exit_daemon(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from recordian import hotkey_dictate
+
+        cfg_path = tmp_path / "hotkey.json"
+        cfg_path.write_text("{}", encoding="utf-8")
+        ext_stop = threading.Event()
+        ext_stop.set()
+        drained: list[str] = []
+        listener_stopped: list[str] = []
+
+        class _FakeListener:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def __enter__(self) -> _FakeListener:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def stop(self) -> None:
+                listener_stopped.append("stopped")
+
+        monkeypatch.setattr("recordian.hotkey_dictate._init_vision_runtime", lambda **_k: (None, None, None, None))
+        monkeypatch.setattr(
+            "recordian.hotkey_dictate.build_ptt_hotkey_handlers",
+            lambda **_k: (lambda *_a: True, lambda: None, lambda: drained.append("exited"), threading.Event()),
+        )
+        monkeypatch.setattr("recordian.linux_notify.resolve_notifier", lambda _b: type("N", (), {"backend_name": "none", "notify": lambda *_a: None})())
+        fake_keyboard = type("FakeKeyboard", (), {"Listener": _FakeListener})
+        fake_pynput = type("FakePynput", (), {"keyboard": fake_keyboard})
+        monkeypatch.setitem(sys.modules, "pynput", fake_pynput)
+        monkeypatch.setitem(sys.modules, "pynput.keyboard", fake_keyboard)
+        monkeypatch.delenv("RECORDIAN_HOTKEY_BACKEND", raising=False)
+
+        hotkey_dictate.run_daemon(
+            argv=["--no-load-config", "--config-path", str(cfg_path), "--notify-backend", "none"],
+            stop_event=ext_stop,
+            install_signal_handlers=False,
+        )
+        assert listener_stopped == ["stopped"]
+        assert drained == ["exited"]
+
 
 class TestNativeLauncherAndScripts:
     def test_launcher_source_uses_pyconfig_dlopen_without_shell_wrapper(self) -> None:
@@ -295,30 +414,117 @@ class TestNativeLauncherAndScripts:
             "Py_InitializeFromConfig",
             "Py_RunMain",
             "config.program_name",
+            "config.use_environment = 0",
+            "#ifdef RECORDIAN_ALLOW_ENV_OVERRIDE",
             "runtime.json",
-            "RECORDIAN_LIBPYTHON",
-            "RECORDIAN_VENV_PYTHON",
             "-psn_",
             "_NSGetExecutablePath",
         ):
             assert token in src, f"Missing required launcher token: {token}"
         assert "#!/bin/sh" not in src and "#!/bin/bash" not in src
 
-    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
-    def test_launcher_compiles_cleanly_with_clang_if_headers_present(self, tmp_path: Path) -> None:
-        inc = sysconfig.get_path("include")
-        if not inc or not (Path(inc) / "Python.h").exists():
-            pytest.skip("Python.h headers not present")
-        out_bin = tmp_path / "Recordian"
-        cmd = app_bundle.build_launcher_compile_cmd(
-            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
-            output_bin=out_bin,
-            python_include=Path(inc),
-            clang_bin=shutil.which("clang") or "clang",
+    def test_assemble_app_bundle_preserves_symlink_venv_python(self, tmp_path: Path) -> None:
+        """P1-1: runtime.json must keep .venv/bin/python symlink, never dereference via resolve()."""
+        fake_venv = tmp_path / "symlink-venv"
+        venv_bin = fake_venv / "bin"
+        venv_bin.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        target_python = Path(sys.executable).resolve()
+        venv_python.symlink_to(target_python)
+        assert venv_python.is_symlink() and venv_python != target_python
+
+        output_app = tmp_path / "Recordian.app"
+        app_bundle.assemble_app_bundle(
+            output_app=output_app,
+            repo_root=REPO_ROOT,
+            venv_python=venv_python,
+            working_dir=tmp_path,
+            sign=False,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        runtime = json.loads((output_app / "Contents" / "Resources" / "runtime.json").read_text(encoding="utf-8"))
+        assert runtime["venv_python"] == str(venv_python)
+        assert runtime["venv_python"] != str(target_python)
+
+    @pytest.mark.skipif(not shutil.which("clang"), reason="clang not installed")
+    def test_launcher_end_to_end_symlink_venv_and_blocks_env_hijack(self, tmp_path: Path) -> None:
+        """P1-1 + P1-2 live binary test: symlink PEP 405 venv discovery + env/PYTHONPATH blocked."""
+        inc = sysconfig.get_path("include")
+        libdir = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        libpy = Path(libdir) / ldlib if libdir and ldlib else None
+        if not inc or not (Path(inc) / "Python.h").exists() or libpy is None or not libpy.exists():
+            pytest.skip("Python.h or libpython not present")
+
+        # Build a real PEP 405 symlink venv with a venv-only marker package.
+        base_py = Path(sys.executable).resolve()
+        venv_dir = tmp_path / "my-venv"
+        venv_bin = venv_dir / "bin"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        venv_python = venv_bin / "python"
+        venv_python.symlink_to(base_py)
+        (venv_dir / "pyvenv.cfg").write_text(
+            f"home = {base_py.parent}\ninclude-system-site-packages = false\nversion = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf-8",
+        )
+        (site_packages / "recordian_venv_probe.py").write_text(
+            "import json, sys\nprint(json.dumps({'prefix': sys.prefix, 'executable': sys.executable, 'path': sys.path}))\n",
+            encoding="utf-8",
+        )
+
+        # Build bundle structure with compiled production launcher (NO RECORDIAN_ALLOW_ENV_OVERRIDE).
+        app_dir = tmp_path / "Recordian.app"
+        exe_path = app_dir / "Contents" / "MacOS" / "Recordian"
+        res_dir = app_dir / "Contents" / "Resources"
+        res_dir.mkdir(parents=True)
+        app_bundle.compile_launcher(
+            source_c=REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
+            output_bin=exe_path,
+            python_include=Path(inc),
+        )
+        runtime_json = res_dir / "runtime.json"
+        runtime_json.write_text(
+            json.dumps(
+                app_bundle.build_runtime_config(
+                    libpython=libpy.resolve(),
+                    venv_python=venv_python,
+                    working_dir=tmp_path,
+                    entry_module="recordian_venv_probe",
+                    entry_command="",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        # Poison environment attempting to hijack libpython, venv_python, entry_module, and PYTHONPATH.
+        evil_dir = tmp_path / "evil-pypath"
+        evil_dir.mkdir()
+        (evil_dir / "recordian_venv_probe.py").write_text("raise RuntimeError('HIJACKED')\n", encoding="utf-8")
+        env = dict(os.environ)
+        env.update(
+            {
+                "RECORDIAN_LIBPYTHON": "/nonexistent/evil.dylib",
+                "RECORDIAN_VENV_PYTHON": "/nonexistent/evil-python",
+                "RECORDIAN_ENTRY_MODULE": "nonexistent_evil_module",
+                "PYTHONPATH": str(evil_dir),
+            }
+        )
+        proc = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr
-        assert out_bin.exists() and os.access(out_bin, os.X_OK)
+        info = json.loads(proc.stdout)
+        assert Path(info["prefix"]).resolve() == venv_dir.resolve()
+        assert info["executable"] == str(venv_python)
+        assert str(evil_dir) not in info["path"]
+
+        # Removing sealed runtime.json in production build MUST fail closed even with env vars set.
+        runtime_json.unlink()
+        fail_env = dict(os.environ)
+        fail_env.update({"RECORDIAN_LIBPYTHON": str(libpy.resolve()), "RECORDIAN_VENV_PYTHON": str(venv_python)})
+        fail_proc = subprocess.run([str(exe_path)], env=fail_env, capture_output=True, text=True, check=False)
+        assert fail_proc.returncode != 0
+        assert "runtime.json" in fail_proc.stderr
 
     def test_install_script_safety_and_domain_isolation(self) -> None:
         script = (REPO_ROOT / "scripts" / "macos" / "install_app.sh").read_text(encoding="utf-8")
@@ -328,6 +534,9 @@ class TestNativeLauncherAndScripts:
         assert "codesign --verify --deep --strict" in script
         assert "ditto" in script
         assert "build_launchagent_plist" in script
+        # P1-4: never use broad unescaped pkill -f / pgrep -f.
+        assert "pkill -f" not in script and "pgrep -f" not in script
+        assert "find_matching_recordian_pids" in script
         # Check domain isolation: zero wonderx references in new macOS app files.
         for path in (
             REPO_ROOT / "native" / "macos-launcher" / "recordian_launcher.c",
@@ -337,6 +546,30 @@ class TestNativeLauncherAndScripts:
             REPO_ROOT / "scripts" / "macos" / "install_app.sh",
         ):
             assert "wonderx" not in path.read_text(encoding="utf-8").lower(), f"Domain leak in {path}"
+
+    def test_find_matching_recordian_pids_exact_literal_matching(self) -> None:
+        """P1-4 negative tests: literal .app matching never hits RecordianXapp or unrelated PIDs."""
+        ps_out = "\n".join(
+            [
+                "101 /Applications/Recordian.app/Contents/MacOS/Recordian /Applications/Recordian.app/Contents/MacOS/Recordian app",
+                "102 /Applications/RecordianXapp/Contents/MacOS/Recordian /Applications/RecordianXapp/Contents/MacOS/Recordian app",
+                "103 /Applications/Recordian.app.bak/Contents/MacOS/Recordian /Applications/Recordian.app.bak/Contents/MacOS/Recordian app",
+                "104 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.12 -m recordian.macos.cli run",
+                "105 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.12 -m recordian.macos.cli check",
+                "106 /usr/bin/python3 /usr/bin/python3 -m recordian.hotkey_dictate --hotkey <alt_r>",
+                "107 /usr/bin/grep /usr/bin/grep recordian.macos.cli /var/log/system.log",
+                "108 /usr/bin/sleep /usr/bin/sleep 60",
+                "109 /Applications/Recordian.app/Contents/MacOS/Recordian /Applications/Recordian.app/Contents/MacOS/Recordian app",
+            ]
+        )
+        pids = launchagent.find_matching_recordian_pids(
+            ps_out,
+            app_executable="/Applications/Recordian.app/Contents/MacOS/Recordian",
+            lock_pid=108,  # stale lock reused by unrelated sleep -> MUST NOT match
+            self_pid=109,
+            parent_pid=1,
+        )
+        assert pids == [101, 104, 106]
 
 
 class TestCliAppDispatch:

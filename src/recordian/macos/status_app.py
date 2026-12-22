@@ -29,9 +29,18 @@ STATUS_READY = "ready"
 STATUS_RECORDING = "recording"
 STATUS_TRANSCRIBING = "transcribing"
 STATUS_PERMISSION_NEEDED = "permission_needed"
+STATUS_ERROR = "error"
+STATUS_STOPPED = "stopped"
 
 APP_STATUSES: frozenset[str] = frozenset(
-    {STATUS_READY, STATUS_RECORDING, STATUS_TRANSCRIBING, STATUS_PERMISSION_NEEDED}
+    {
+        STATUS_READY,
+        STATUS_RECORDING,
+        STATUS_TRANSCRIBING,
+        STATUS_PERMISSION_NEEDED,
+        STATUS_ERROR,
+        STATUS_STOPPED,
+    }
 )
 
 STATUS_LABELS: dict[str, str] = {
@@ -39,6 +48,8 @@ STATUS_LABELS: dict[str, str] = {
     STATUS_RECORDING: "录音中 (Recording)",
     STATUS_TRANSCRIBING: "转写中 (Transcribing)",
     STATUS_PERMISSION_NEEDED: "缺少权限 (Permission Needed)",
+    STATUS_ERROR: "异常 (Error)",
+    STATUS_STOPPED: "已停止 (Stopped)",
 }
 
 STATUS_BADGES: dict[str, str] = {
@@ -46,6 +57,8 @@ STATUS_BADGES: dict[str, str] = {
     STATUS_RECORDING: "◉",
     STATUS_TRANSCRIBING: "◐",
     STATUS_PERMISSION_NEEDED: "!",
+    STATUS_ERROR: "×",
+    STATUS_STOPPED: "○",
 }
 
 STATUS_ICON_KEYS: dict[str, str] = {
@@ -53,6 +66,8 @@ STATUS_ICON_KEYS: dict[str, str] = {
     STATUS_RECORDING: "recording",
     STATUS_TRANSCRIBING: "transcribing",
     STATUS_PERMISSION_NEEDED: "permission_needed",
+    STATUS_ERROR: "permission_needed",
+    STATUS_STOPPED: "idle",
 }
 
 DEFAULT_CONFIG_PATH = Path("~/.config/recordian/hotkey.json")
@@ -163,10 +178,11 @@ def format_permission_detail(snapshot: PermissionSnapshot) -> str:
 
 @dataclass
 class StatusStateMachine:
-    """Thread-safe 4-state UI + TCC permission recovery state machine."""
+    """Thread-safe UI + TCC permission recovery state machine."""
 
     permissions: PermissionSnapshot
     status: str = field(init=False)
+    last_error: str = field(default="", init=False)
     on_permissions_restored: Callable[[], None] | None = None
     on_permissions_lost: Callable[[], None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -187,34 +203,47 @@ class StatusStateMachine:
                     callback = self.on_permissions_lost
             elif not was_ready:
                 self.status = STATUS_READY
+                self.last_error = ""
                 callback = self.on_permissions_restored
             current = self.status
         if callback is not None:
             callback()
         return current
 
-    def handle_daemon_event(self, event_name: str) -> str:
-        """Map dictation daemon lifecycle events to the 4-state menu-bar model."""
+    def handle_daemon_event(self, event_name: str, *, error: str = "") -> str:
+        """Map dictation daemon lifecycle events without masking error/stopped as ready."""
         with self._lock:
             if not self.permissions.hotkey_ready:
                 # Fail closed: never claim ready/recording/transcribing without both TCC grants.
                 self.status = STATUS_PERMISSION_NEEDED
+                return self.status
+            if event_name == "error":
+                self.status = STATUS_ERROR
+                self.last_error = str(error or "未知错误").strip()
+                return self.status
+            if event_name == "stopped":
+                # Preserve STATUS_ERROR when the daemon thread emits a trailing "stopped" in finally.
+                if self.status != STATUS_ERROR:
+                    self.status = STATUS_STOPPED
                 return self.status
             mapped = {
                 "recording_started": STATUS_RECORDING,
                 "processing_started": STATUS_TRANSCRIBING,
                 "ready": STATUS_READY,
                 "result": STATUS_READY,
-                "error": STATUS_READY,
-                "stopped": STATUS_READY,
             }.get(event_name)
             if mapped is not None:
                 self.status = mapped
+                self.last_error = ""
             return self.status
 
     def snapshot(self) -> tuple[str, PermissionSnapshot]:
         with self._lock:
             return self.status, self.permissions
+
+    def snapshot_with_error(self) -> tuple[str, PermissionSnapshot, str]:
+        with self._lock:
+            return self.status, self.permissions, self.last_error
 
 
 def build_menu_items(
@@ -222,14 +251,20 @@ def build_menu_items(
     status: str,
     perms: PermissionSnapshot,
     summary: ConfigSummary,
+    error_detail: str = "",
 ) -> list[MenuItemSpec]:
     """Build declarative menu entries for rendering into AppKit ``NSMenu``."""
     label = STATUS_LABELS.get(status, STATUS_LABELS[STATUS_PERMISSION_NEEDED])
     perm_detail = format_permission_detail(perms)
     items: list[MenuItemSpec] = [
         MenuItemSpec(kind="info", title=f"状态：{label}", enabled=False),
-        MenuItemSpec(kind="info", title=perm_detail, enabled=False),
     ]
+    if status == STATUS_ERROR and error_detail.strip():
+        reason = error_detail.strip()
+        if len(reason) > 80:
+            reason = reason[:77] + "..."
+        items.append(MenuItemSpec(kind="info", title=f"原因：{reason}", enabled=False))
+    items.append(MenuItemSpec(kind="info", title=perm_detail, enabled=False))
     hotkey_line = f"热键：{summary.hotkey}"
     if summary.toggle_hotkey:
         hotkey_line += f" / 切换：{summary.toggle_hotkey}"
@@ -316,8 +351,10 @@ class InProcessDaemonController:
                         on_event=self._on_event,
                         install_signal_handlers=False,
                     )
-                except SystemExit:
-                    pass
+                except SystemExit as exc:
+                    if exc.code not in (None, 0):
+                        logger.error("In-process dictation daemon exited with code %s", exc.code)
+                        self._on_event({"event": "error", "error": f"守护进程异常退出 (exit={exc.code})"})
                 except Exception as exc:  # noqa: BLE001 - surface daemon errors to UI
                     logger.exception("In-process dictation daemon exited with error")
                     self._on_event({"event": "error", "error": str(exc)})
@@ -410,7 +447,8 @@ def _run_appkit_loop(
     def _on_daemon_event(payload: dict[str, object]) -> None:
         event_name = str(payload.get("event", ""))
         if event_name:
-            state_machine.handle_daemon_event(event_name)
+            error_msg = str(payload.get("error", "")) if event_name == "error" else ""
+            state_machine.handle_daemon_event(event_name, error=error_msg)
             _schedule_refresh()
 
     controller = InProcessDaemonController(on_event=_on_daemon_event, daemon_args=daemon_args)
@@ -440,14 +478,19 @@ def _run_appkit_loop(
             return self
 
         def refreshUI_(self, _sender: Any) -> None:
-            current_status, current_perms = state_machine.snapshot()
+            current_status, current_perms, error_detail = state_machine.snapshot_with_error()
             button = status_item.button()
             if button is not None:
                 badge = STATUS_BADGES.get(current_status, "●")
                 image = loaded_images.get(current_status)
                 if image is not None:
                     button.setImage_(image)
-                    button.setTitle_("!" if current_status == STATUS_PERMISSION_NEEDED else "")
+                    if current_status == STATUS_PERMISSION_NEEDED:
+                        button.setTitle_("!")
+                    elif current_status == STATUS_ERROR:
+                        button.setTitle_("×")
+                    else:
+                        button.setTitle_("")
                 else:
                     button.setTitle_(f"R{badge}")
                 button.setToolTip_(f"Recordian — {STATUS_LABELS.get(current_status, current_status)}")
@@ -468,7 +511,12 @@ def _run_appkit_loop(
                 "reload": "reloadService:",
                 "quit": "quitApp:",
             }
-            for spec in build_menu_items(status=current_status, perms=current_perms, summary=summary):
+            for spec in build_menu_items(
+                status=current_status,
+                perms=current_perms,
+                summary=summary,
+                error_detail=error_detail,
+            ):
                 if spec.kind == "separator":
                     menu.addItem_(AppKit.NSMenuItem.separatorItem())
                     continue
@@ -512,12 +560,16 @@ def _run_appkit_loop(
             controller.stop()
             app.terminate_(None)
 
+        def applicationWillTerminate_(self, _notification: Any) -> None:
+            controller.stop()
+
         def shutdownFromSignal_(self, _sender: Any) -> None:
             controller.stop()
             app.terminate_(None)
 
     delegate = _RecordianMenuDelegate.alloc().init()
     delegate_ref["delegate"] = delegate
+    app.setDelegate_(delegate)
 
     def _signal_handler(_signum: int, _frame: Any) -> None:
         delegate.performSelectorOnMainThread_withObject_waitUntilDone_(

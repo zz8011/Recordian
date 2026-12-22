@@ -79,6 +79,68 @@ def uninstall() -> list[str]:
     return messages
 
 
+def find_matching_recordian_pids(
+    ps_output: str,
+    *,
+    app_executable: str,
+    lock_pid: int | None = None,
+    self_pid: int | None = None,
+    parent_pid: int | None = None,
+) -> list[int]:
+    """Return PIDs matching the installed Recordian app or legacy bare-Python daemon.
+
+    Uses strict literal comparisons (never regex ``pkill -f``/``pgrep -f``) so paths containing
+    regex metacharacters like ``.app`` cannot match unrelated commands such as ``RecordianXapp``.
+    """
+    app_exec = app_executable.strip()
+    skip = {p for p in (self_pid, parent_pid) if p is not None}
+    matched: list[int] = []
+    seen: set[int] = set()
+
+    for line in ps_output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 2)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid <= 1 or pid in skip or pid in seen:
+            continue
+        comm = parts[1]
+        args = parts[2] if len(parts) >= 3 else comm
+        tokens = args.split()
+        comm_base = os.path.basename(comm).lower()
+
+        exact_app = bool(
+            app_exec
+            and (comm == app_exec or args == app_exec or args.startswith(app_exec + " "))
+        )
+        legacy_cli = False
+        if comm_base.startswith("python"):
+            for idx in range(len(tokens) - 1):
+                if tokens[idx] == "-m" and tokens[idx + 1] in ("recordian.macos.cli", "recordian.hotkey_dictate"):
+                    if tokens[idx + 1] == "recordian.hotkey_dictate":
+                        legacy_cli = True
+                    else:
+                        next_tok = tokens[idx + 2] if idx + 2 < len(tokens) else "run"
+                        legacy_cli = next_tok in ("run", "app") or next_tok.startswith("-")
+                    break
+        elif comm_base in ("recordian-macos", "recordian-hotkey-dictate"):
+            legacy_cli = True
+
+        lock_match = lock_pid is not None and pid == lock_pid and "recordian" in args.lower()
+
+        if exact_app or legacy_cli or lock_match:
+            seen.add(pid)
+            matched.append(pid)
+
+    return matched
+
+
 def status() -> str:
     path = launchagent_path()
     if not path.exists():

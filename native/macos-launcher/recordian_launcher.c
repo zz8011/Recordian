@@ -118,6 +118,7 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
     return 0;
 }
 
+#ifdef RECORDIAN_ALLOW_ENV_OVERRIDE
 static void apply_env_override(const char *env_name, char *out, size_t out_size) {
     const char *val = getenv(env_name);
     if (val && val[0] != '\0') {
@@ -127,6 +128,7 @@ static void apply_env_override(const char *env_name, char *out, size_t out_size)
         }
     }
 }
+#endif
 
 static int resolve_executable_path(char *out, size_t out_size) {
     char raw[PATH_MAX];
@@ -196,6 +198,7 @@ static int load_runtime_config(const char *bundle_root, RuntimeConfig *cfg) {
         return -1;
     }
 
+    int loaded_from_bundle = 0;
     FILE *fp = fopen(config_path, "rb");
     if (fp != NULL) {
         char *buf = (char *)calloc(1, MAX_RUNTIME_JSON_BYTES + 1);
@@ -225,19 +228,27 @@ static int load_runtime_config(const char *bundle_root, RuntimeConfig *cfg) {
             return -1;
         }
         free(buf);
+        loaded_from_bundle = 1;
     }
 
-    /* Environment overrides allow testing/relocation without resigning the bundle. */
+#ifdef RECORDIAN_ALLOW_ENV_OVERRIDE
+    /* Debug-only override hook; production builds never allow untrusted env hijacking. */
     apply_env_override("RECORDIAN_LIBPYTHON", cfg->libpython, sizeof(cfg->libpython));
     apply_env_override("RECORDIAN_VENV_PYTHON", cfg->venv_python, sizeof(cfg->venv_python));
     apply_env_override("RECORDIAN_WORKDIR", cfg->working_dir, sizeof(cfg->working_dir));
     apply_env_override("RECORDIAN_ENTRY_MODULE", cfg->entry_module, sizeof(cfg->entry_module));
     apply_env_override("RECORDIAN_ENTRY_COMMAND", cfg->entry_command, sizeof(cfg->entry_command));
+#else
+    if (!loaded_from_bundle) {
+        fprintf(stderr, "Recordian launcher: missing sealed runtime.json at %s\n", config_path);
+        return -1;
+    }
+#endif
 
     if (cfg->libpython[0] == '\0' || cfg->venv_python[0] == '\0') {
         fprintf(
             stderr,
-            "Recordian launcher: missing libpython or venv_python (checked %s and env vars)\n",
+            "Recordian launcher: missing libpython or venv_python in %s\n",
             config_path
         );
         return -1;
@@ -337,6 +348,8 @@ int main(int argc, char *argv[]) {
     PyConfig config;
     p_init_cfg(&config);
     config.parse_argv = 0;
+    /* Block PYTHONPATH / PYTHONHOME / PYTHONSTARTUP injection into TCC-trusted process. */
+    config.use_environment = 0;
 
     /*
      * Setting program_name to .venv/bin/python enables PEP 405 pyvenv.cfg discovery

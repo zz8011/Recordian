@@ -106,26 +106,62 @@ if [[ -d "${CONFIG_DIR}" ]]; then
   chmod -R go-rwx "${BACKUP_DIR}/config_recordian"
 fi
 
-# 3. Stop old LaunchAgent and any lingering bare-Python daemon to avoid lock contention.
+# 3. Stop old LaunchAgent and any lingering exact-match instances to avoid lock contention.
 echo "[STEP 3/6] Stopping previous ${LAUNCHAGENT_LABEL} service"
 UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/${LAUNCHAGENT_LABEL}" >/dev/null 2>&1 || true
-pkill -TERM -f "recordian\.macos\.cli" >/dev/null 2>&1 || true
-pkill -TERM -f "recordian\.hotkey_dictate" >/dev/null 2>&1 || true
-pkill -TERM -f "${INSTALL_PATH}/Contents/MacOS/Recordian" >/dev/null 2>&1 || true
+
+APP_EXECUTABLE="${INSTALL_PATH}/Contents/MacOS/Recordian"
+list_recordian_pids() {
+  ps -eo pid=,comm=,args= | "${VENV_PYTHON}" -c '
+import os, sys
+from pathlib import Path
+from recordian.macos.launchagent import find_matching_recordian_pids
+
+app_exec = sys.argv[1]
+lock_path = Path(sys.argv[2])
+self_pid = int(sys.argv[3])
+parent_pid = int(sys.argv[4])
+lock_pid = None
+if lock_path.is_file():
+    raw = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+    if raw.isdigit():
+        lock_pid = int(raw)
+pids = find_matching_recordian_pids(
+    sys.stdin.read(),
+    app_executable=app_exec,
+    lock_pid=lock_pid,
+    self_pid=self_pid,
+    parent_pid=parent_pid,
+)
+for pid in pids:
+    if pid != os.getpid():
+        print(pid)
+' "${APP_EXECUTABLE}" "${LOCK_FILE}" "$$" "${PPID}"
+}
+
+MATCHED_PIDS="$(list_recordian_pids)"
+if [[ -n "${MATCHED_PIDS}" ]]; then
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] && kill -TERM "${pid}" >/dev/null 2>&1 || true
+  done <<< "${MATCHED_PIDS}"
+fi
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -f "recordian\.macos\.cli|recordian\.hotkey_dictate|${INSTALL_PATH}/Contents/MacOS/Recordian" >/dev/null 2>&1; then
+  MATCHED_PIDS="$(list_recordian_pids)"
+  if [[ -z "${MATCHED_PIDS}" ]]; then
     break
   fi
   sleep 0.5
 done
 
-if pgrep -f "recordian\.macos\.cli|recordian\.hotkey_dictate|${INSTALL_PATH}/Contents/MacOS/Recordian" >/dev/null 2>&1; then
+# Re-verify PIDs literally before sending SIGKILL to guard against PID reuse.
+MATCHED_PIDS="$(list_recordian_pids)"
+if [[ -n "${MATCHED_PIDS}" ]]; then
   echo "[WARN] Force-stopping remaining Recordian daemon process" >&2
-  pkill -KILL -f "recordian\.macos\.cli" >/dev/null 2>&1 || true
-  pkill -KILL -f "recordian\.hotkey_dictate" >/dev/null 2>&1 || true
-  pkill -KILL -f "${INSTALL_PATH}/Contents/MacOS/Recordian" >/dev/null 2>&1 || true
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] && kill -KILL "${pid}" >/dev/null 2>&1 || true
+  done <<< "${MATCHED_PIDS}"
   sleep 0.5
 fi
 
