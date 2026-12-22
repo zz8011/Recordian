@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import launchagent, menubar, status_app
 from .audio import BACKEND as RECORD_BACKEND
-from .audio import choose_record_backend, list_audio_devices
+from .audio import choose_record_backend, list_audio_devices, resolve_ffmpeg_binary
 from .commit import BACKEND as COMMIT_BACKEND
 from .notify import OSAScriptNotifier
 from .permissions import (
@@ -86,7 +86,7 @@ def _config_asr_endpoint() -> str:
 
 
 def run_check(*, asr_endpoint: str = "") -> tuple[bool, list[str]]:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_ffmpeg_binary()
     lines = [
         f"[INFO] 系统: macOS {platform.mac_ver()[0]} ({platform.machine()})",
         f"[INFO] ffmpeg: {ffmpeg or '未找到（brew install ffmpeg）'}",
@@ -174,7 +174,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(lines))
         return 0 if ok else 1
     if command == "devices":
-        ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        ffmpeg = resolve_ffmpeg_binary()
+        if ffmpeg is None:
+            print("未找到 ffmpeg 可执行文件：请先安装 Homebrew 版 ffmpeg（brew install ffmpeg）", file=sys.stderr)
+            return 1
         for index, name in list_audio_devices(ffmpeg):
             print(f"{index}\t{name}")
         return 0
@@ -199,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         app.run()
         return 0
     try:
-        choose_record_backend(shutil.which("ffmpeg"))
+        choose_record_backend(resolve_ffmpeg_binary())
     except RuntimeError as exc:
         print(f"Recordian 无法启动：{exc}", file=sys.stderr)
         return 1

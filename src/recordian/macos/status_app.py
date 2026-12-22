@@ -87,6 +87,20 @@ class PermissionSnapshot:
         """Fail closed: both Accessibility AND Input Monitoring must be granted."""
         return bool(self.accessibility and self.input_monitoring)
 
+    @property
+    def recording_ready(self) -> bool:
+        """Fail closed: hotkey tap plus microphone authorization; never run ffmpeg before it."""
+        return self.hotkey_ready and self.microphone == "authorized"
+
+
+def mic_permission_blocker(microphone: str) -> str:
+    """User-facing blocker text for mic states that must gate the daemon; ``""`` when authorized."""
+    return {
+        "not_determined": "待授权麦克风（点击请求）",
+        "denied": "麦克风权限被拒绝（前往系统设置开启）",
+        "restricted": "麦克风权限被拒绝（前往系统设置开启）",
+    }.get(microphone, "")
+
 
 @dataclass(frozen=True, slots=True)
 class ConfigSummary:
@@ -188,15 +202,15 @@ class StatusStateMachine:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.status = STATUS_READY if self.permissions.hotkey_ready else STATUS_PERMISSION_NEEDED
+        self.status = STATUS_READY if self.permissions.recording_ready else STATUS_PERMISSION_NEEDED
 
     def update_permissions(self, snapshot: PermissionSnapshot) -> str:
         """Refresh permissions; fire recovery/loss callbacks strictly on edge transitions."""
         callback: Callable[[], None] | None = None
         with self._lock:
-            was_ready = self.permissions.hotkey_ready
+            was_ready = self.permissions.recording_ready
             self.permissions = snapshot
-            is_ready = snapshot.hotkey_ready
+            is_ready = snapshot.recording_ready
             if not is_ready:
                 self.status = STATUS_PERMISSION_NEEDED
                 if was_ready:
@@ -213,8 +227,9 @@ class StatusStateMachine:
     def handle_daemon_event(self, event_name: str, *, error: str = "") -> str:
         """Map dictation daemon lifecycle events without masking error/stopped as ready."""
         with self._lock:
-            if not self.permissions.hotkey_ready:
-                # Fail closed: never claim ready/recording/transcribing without both TCC grants.
+            if not self.permissions.recording_ready:
+                # Fail closed: never claim ready/recording/transcribing without
+                # both TCC grants AND microphone authorization.
                 self.status = STATUS_PERMISSION_NEEDED
                 return self.status
             if event_name == "error":
@@ -265,6 +280,9 @@ def build_menu_items(
             reason = reason[:77] + "..."
         items.append(MenuItemSpec(kind="info", title=f"原因：{reason}", enabled=False))
     items.append(MenuItemSpec(kind="info", title=perm_detail, enabled=False))
+    mic_blocker = mic_permission_blocker(perms.microphone)
+    if mic_blocker:
+        items.append(MenuItemSpec(kind="info", title=mic_blocker, enabled=False))
     hotkey_line = f"热键：{summary.hotkey}"
     if summary.toggle_hotkey:
         hotkey_line += f" / 切换：{summary.toggle_hotkey}"
@@ -292,7 +310,8 @@ def build_menu_items(
             ),
             MenuItemSpec(
                 kind="action",
-                title="打开麦克风设置",
+                # not_determined 时同一入口先弹原生授权框；denied/restricted 时跳转系统设置。
+                title="请求麦克风权限" if perms.microphone == "not_determined" else "打开麦克风设置",
                 action_id="open_mic",
                 url=permissions.PRIVACY_SETTINGS_URLS["mic"],
             ),
@@ -456,14 +475,25 @@ def _run_appkit_loop(
     controller = InProcessDaemonController(on_event=_on_daemon_event, daemon_args=daemon_args)
 
     def _on_permissions_restored() -> None:
-        logger.info("TCC permissions granted; starting dictation daemon")
+        logger.info("TCC + microphone permissions granted; starting dictation daemon")
         controller.reload(permissions_granted=True)
         _schedule_refresh()
 
     def _on_permissions_lost() -> None:
-        logger.warning("TCC permissions lost; pausing dictation daemon")
+        logger.warning("TCC/microphone permissions lost; pausing dictation daemon")
         controller.stop()
         _schedule_refresh()
+
+    def _request_mic_permission() -> None:
+        """Trigger the native prompt once; completion lands on a background queue, so
+        hop back to the main thread before touching UI or the daemon controller."""
+
+        def _on_result(_status: str) -> None:
+            delegate = delegate_ref.get("delegate")
+            if delegate is not None:
+                delegate.performSelectorOnMainThread_withObject_waitUntilDone_("pollTimer:", None, False)
+
+        permissions.request_microphone_permission(_on_result)
 
     initial_perms = probe_permissions()
     state_machine = StatusStateMachine(
@@ -552,6 +582,10 @@ def _run_appkit_loop(
             permissions.open_privacy_settings("input")
 
         def openMic_(self, _sender: Any) -> None:
+            perms = probe_permissions()
+            if perms.microphone == "not_determined":
+                _request_mic_permission()
+                return
             permissions.open_privacy_settings("mic")
 
         def openLogs_(self, _sender: Any) -> None:
@@ -560,7 +594,7 @@ def _run_appkit_loop(
         def reloadService_(self, _sender: Any) -> None:
             perms = probe_permissions()
             state_machine.update_permissions(perms)
-            controller.reload(permissions_granted=perms.hotkey_ready)
+            controller.reload(permissions_granted=perms.recording_ready)
             self.refreshUI_(None)
 
         def quitApp_(self, _sender: Any) -> None:
@@ -590,7 +624,11 @@ def _run_appkit_loop(
     signal.signal(signal.SIGINT, _signal_handler)
 
     delegate.refreshUI_(None)
-    if initial_perms.hotkey_ready:
+    if initial_perms.hotkey_ready and initial_perms.microphone == "not_determined":
+        # macOS 麦克风列表不支持拖入 App：必须由 App 主动弹一次原生授权框，
+        # 用户点「允许」后 pollTimer 检测到 authorized 再自动拉起守护线程。
+        _request_mic_permission()
+    if initial_perms.recording_ready:
         controller.start()
 
     timer = Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(

@@ -699,6 +699,7 @@ class TestMacosCli:
         assert cli.build_parser().parse_args(["--check"]).check is True
         assert cli.build_parser().parse_args([]).command is None
         monkeypatch.setattr(cli, "list_audio_devices", lambda _: [(0, "mic"), (1, "usb")])
+        monkeypatch.setattr(cli, "resolve_ffmpeg_binary", lambda: "/usr/bin/ffmpeg")
         assert cli.main(["devices"]) == 0
         monkeypatch.setattr(cli, "open_privacy_settings", lambda kind: kind == "mic")
         assert cli.main(["--open", "mic"]) == 0 and cli.main(["--open", "input"]) == 1
@@ -801,3 +802,108 @@ def test_entry_point_registered() -> None:
     text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert 'recordian-macos = "recordian.macos.cli:main"' in text
     assert subprocess.run([sys.executable, "-m", "recordian.macos.cli", "--help"], capture_output=True).returncode == 0
+
+
+class TestFfmpegResolutionMinimalPath:
+    """LaunchServices minimal-PATH fallback: ffmpeg must be found (or clearly reported missing)."""
+
+    def test_fallback_hits_homebrew_candidate_when_path_minimal(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        fake = tmp_path / "opt" / "homebrew" / "bin" / "ffmpeg"
+        fake.parent.mkdir(parents=True)
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake.chmod(0o755)
+        monkeypatch.setattr(audio.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(audio, "FFMPEG_FALLBACK_CANDIDATES", (str(fake),))
+        assert audio.resolve_ffmpeg_binary() == str(fake)
+
+    def test_fallback_skips_non_executable_candidate(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        fake = tmp_path / "opt" / "homebrew" / "bin" / "ffmpeg"
+        fake.parent.mkdir(parents=True)
+        fake.write_text("not executable", encoding="utf-8")
+        fake.chmod(0o644)
+        monkeypatch.setattr(audio.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(audio, "FFMPEG_FALLBACK_CANDIDATES", (str(fake),))
+        assert audio.resolve_ffmpeg_binary() is None
+
+    def test_missing_ffmpeg_reports_ffmpeg_not_no_mic(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """负测：ffmpeg 缺失必须报「未找到 ffmpeg」，绝不伪装成「未检测到麦克风设备」。"""
+        monkeypatch.setattr(audio, "resolve_ffmpeg_binary", lambda: None)
+        monkeypatch.setattr(cli, "resolve_ffmpeg_binary", lambda: None)
+        monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "authorized")
+        with pytest.raises(RuntimeError, match="未找到 ffmpeg"):
+            audio.choose_record_backend(None)
+        with pytest.raises(RuntimeError) as excinfo:
+            cli.choose_record_backend(cli.resolve_ffmpeg_binary())
+        assert "未检测到麦克风" not in str(excinfo.value)
+
+    def test_choose_backend_uses_resolved_fallback_binary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[str] = []
+
+        def _fake_list(ffmpeg_bin: str) -> list[tuple[int, str]]:
+            calls.append(ffmpeg_bin)
+            return [(0, "mic")]
+
+        monkeypatch.setattr(audio, "resolve_ffmpeg_binary", lambda: "/opt/homebrew/bin/ffmpeg")
+        monkeypatch.setattr(audio, "list_audio_devices", _fake_list)
+        monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "authorized")
+        assert audio.choose_record_backend(audio.resolve_ffmpeg_binary()) == "avfoundation"
+        assert calls == ["/opt/homebrew/bin/ffmpeg"]
+
+
+class TestMicrophonePermissionRequest:
+    """主动 requestAccessForMediaType：非 macOS / 防重入 / 回调状态映射。"""
+
+    def test_non_darwin_returns_false_without_crash(self) -> None:
+        if sys.platform == "darwin":
+            pytest.skip("negative test targets non-macOS CI")
+        assert permissions.request_microphone_permission() is False
+
+    def test_in_flight_guard_blocks_stacked_prompts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(permissions.sys, "platform", "darwin")
+        fake_module = SimpleNamespace()
+        calls: list[object] = []
+
+        class _Device:
+            @staticmethod
+            def requestAccessForMediaType_completionHandler_(media: str, handler: object) -> None:
+                calls.append((media, handler))
+
+        fake_module.AVCaptureDevice = _Device
+        monkeypatch.setitem(sys.modules, "AVFoundation", fake_module)
+        monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "not_determined")
+
+        seen: list[str] = []
+        assert permissions.request_microphone_permission(seen.append) is True
+        # 防重入：in-flight 期间第二次请求被拒绝，绝不无限连弹。
+        assert permissions.request_microphone_permission(seen.append) is False
+        assert len(calls) == 1
+        assert calls[0][0] == "soun"
+        # 模拟用户点「允许」：completion handler 回带 authorized，并释放 in-flight 锁。
+        handler = calls[0][1]
+        monkeypatch.setattr(permissions, "microphone_authorization_status", lambda: "authorized")
+        handler(True)  # type: ignore[operator]
+        assert seen == ["authorized"]
+        assert permissions.request_microphone_permission(seen.append) is True
+        # 收尾：完成最后一次请求的回调，释放 in-flight 锁，避免污染后续用例。
+        calls[0][1](True)  # type: ignore[operator]
+
+    def test_prompt_exception_fails_closed_and_releases_guard(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(permissions.sys, "platform", "darwin")
+
+        class _BoomDevice:
+            @staticmethod
+            def requestAccessForMediaType_completionHandler_(_media: str, _handler: object) -> None:
+                raise RuntimeError("AVFoundation exploded")
+
+        class _OkDevice:
+            @staticmethod
+            def requestAccessForMediaType_completionHandler_(_media: str, _handler: object) -> None:
+                return None
+
+        monkeypatch.setitem(sys.modules, "AVFoundation", SimpleNamespace(AVCaptureDevice=_BoomDevice))
+        assert permissions.request_microphone_permission() is False
+        # 异常后 in-flight 锁已释放：换正常实现可立即再弹，绝不永久卡死。
+        monkeypatch.setitem(sys.modules, "AVFoundation", SimpleNamespace(AVCaptureDevice=_OkDevice))
+        assert permissions.request_microphone_permission() is True

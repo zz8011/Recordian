@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import subprocess
+import sys
+import threading
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from typing import Any
 
 from . import objc_runtime
 
@@ -19,6 +23,11 @@ PRIVACY_SETTINGS_URLS = {
 }
 
 _MIC_STATUS = {0: "not_determined", 1: "restricted", 2: "denied", 3: "authorized"}
+
+# In-flight guard: macOS shows the prompt at most once per app, but a burst of
+# poll/menu clicks must never stack concurrent requestAccess calls.
+_mic_request_lock = threading.Lock()
+_mic_request_in_flight = False
 
 
 def _framework(name: str) -> ctypes.CDLL:
@@ -38,6 +47,47 @@ def microphone_authorization_status() -> str:
     except (OSError, AttributeError, ValueError):
         return "unknown"
     return _MIC_STATUS.get(int(status), "unknown")
+
+
+def request_microphone_permission(callback: Callable[[str], None] | None = None) -> bool:
+    """Trigger the native macOS microphone prompt via ``requestAccessForMediaType:completionHandler:``.
+
+    The system settings microphone list cannot accept drag-and-drop apps; the app must
+    call this once while status is ``not_determined``. Safe on non-macOS / without PyObjC
+    (returns ``False`` and never raises). An in-flight guard prevents stacked prompts.
+
+    The completion handler fires on an arbitrary background queue — callers that touch
+    UI must dispatch back to the main thread themselves.
+    """
+    global _mic_request_in_flight
+    if sys.platform != "darwin":
+        return False
+    try:
+        import AVFoundation  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    with _mic_request_lock:
+        if _mic_request_in_flight:
+            return False
+        _mic_request_in_flight = True
+
+    def _done(granted: Any) -> None:
+        global _mic_request_in_flight
+        try:
+            status = microphone_authorization_status()
+            if callback is not None:
+                callback("authorized" if bool(granted) and status == "authorized" else status)
+        finally:
+            with _mic_request_lock:
+                _mic_request_in_flight = False
+
+    try:
+        AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_("soun", _done)
+    except Exception:  # noqa: BLE001 - a failed prompt must not crash the menu-bar app
+        with _mic_request_lock:
+            _mic_request_in_flight = False
+        return False
+    return True
 
 
 def accessibility_trusted() -> bool:

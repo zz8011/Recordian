@@ -256,6 +256,74 @@ static int load_runtime_config(const char *bundle_root, RuntimeConfig *cfg) {
     return 0;
 }
 
+/*
+ * LaunchServices / Finder launches provide PATH=/usr/bin:/bin:/usr/sbin:/sbin, which
+ * hides Homebrew binaries (ffmpeg, osascript companions, ...). Deterministically merge
+ * the absolute standard + Homebrew directories into PATH before Python starts so
+ * shutil.which("ffmpeg") works identically for GUI and terminal launches.
+ * Only fixed absolute entries are ever added; nothing caller-controlled is injected.
+ */
+static void ensure_homebrew_path(void) {
+    static const char *wanted[] = {
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    };
+    const char *existing = getenv("PATH");
+    char merged[PATH_MAX * 2];
+    size_t used = 0;
+    int overflow = 0;
+
+    if (existing != NULL && existing[0] == '/') {
+        size_t len = strlen(existing);
+        if (len < sizeof(merged)) {
+            memcpy(merged, existing, len);
+            used = len;
+        } else {
+            overflow = 1;
+        }
+    }
+
+    if (!overflow) {
+        for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+            const char *dir = wanted[i];
+            size_t dlen = strlen(dir);
+            /* Skip when the directory is already a PATH entry (prefix, infix or exact). */
+            const char *cursor = merged;
+            int present = 0;
+            while (!present && cursor < merged + used) {
+                const char *end = memchr(cursor, ':', (size_t)(merged + used - cursor));
+                size_t elen = end ? (size_t)(end - cursor) : (size_t)(merged + used - cursor);
+                if (elen == dlen && memcmp(cursor, dir, dlen) == 0) {
+                    present = 1;
+                }
+                cursor = end ? end + 1 : merged + used;
+            }
+            if (present) {
+                continue;
+            }
+            if (used + 1 + dlen >= sizeof(merged)) {
+                overflow = 1;
+                break;
+            }
+            merged[used++] = ':';
+            memcpy(merged + used, dir, dlen);
+            used += dlen;
+        }
+    }
+
+    if (overflow || used == 0) {
+        /* Unusable/absent PATH: fall back to the safe absolute baseline. */
+        setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
+        return;
+    }
+    merged[used] = '\0';
+    setenv("PATH", merged, 1);
+}
+
 static void *require_symbol(void *handle, const char *symbol) {
     dlerror();
     void *sym = dlsym(handle, symbol);
@@ -268,6 +336,8 @@ static void *require_symbol(void *handle, const char *symbol) {
 }
 
 int main(int argc, char *argv[]) {
+    ensure_homebrew_path();
+
     char exe_path[PATH_MAX];
     char bundle_root[PATH_MAX];
     if (resolve_executable_path(exe_path, sizeof(exe_path)) != 0 ||
