@@ -12,6 +12,8 @@ All heavy logic has been decomposed into sibling modules:
 
 from __future__ import annotations
 
+from typing import Any
+
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility (e.g. tray_gui imports build_parser)
 # ---------------------------------------------------------------------------
@@ -180,6 +182,16 @@ def _build_vision_control_handlers(
 
 
 def main() -> None:
+    run_daemon()
+
+
+def run_daemon(
+    *,
+    argv: list[str] | None = None,
+    stop_event: Any = None,
+    on_event: Any = None,
+    install_signal_handlers: bool = True,
+) -> None:
     import logging
     import sys
     import threading
@@ -187,6 +199,7 @@ def main() -> None:
     from recordian.error_tracker import get_error_tracker
 
     logger = logging.getLogger(__name__)
+    is_main_thread = threading.current_thread() is threading.main_thread()
 
     from recordian.native_core import load_library
 
@@ -200,34 +213,41 @@ def main() -> None:
     except Exception:  # noqa: BLE001
         pass
 
-    def handle_exception(exc_type, exc_value, exc_traceback):
-        """Global exception handler."""
-        if issubclass(exc_type, KeyboardInterrupt):
-            sys.__excepthook__(exc_type, exc_value, exc_traceback)
-            return
+    if is_main_thread and install_signal_handlers:
 
-        logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
-        tracker = get_error_tracker()
-        if tracker:
-            tracker.capture_exception(exc_value)
+        def handle_exception(exc_type, exc_value, exc_traceback):
+            """Global exception handler."""
+            if issubclass(exc_type, KeyboardInterrupt):
+                sys.__excepthook__(exc_type, exc_value, exc_traceback)
+                return
 
-    def handle_thread_exception(thread_args) -> None:
-        """线程内异常也记进日志文件（默认只打到 stderr）。"""
-        logger.error(
-            "Uncaught thread exception in %s",
-            getattr(thread_args.thread, "name", "unknown"),
-            exc_info=(thread_args.exc_type, thread_args.exc_value, thread_args.exc_traceback),
-        )
-        try:
-            threading.__excepthook__(thread_args)
-        except Exception:  # noqa: BLE001
-            pass
+            logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
+            tracker = get_error_tracker()
+            if tracker:
+                tracker.capture_exception(exc_value)
 
-    sys.excepthook = handle_exception
-    threading.excepthook = handle_thread_exception
+        def handle_thread_exception(thread_args) -> None:
+            """线程内异常也记进日志文件（默认只打到 stderr）。"""
+            logger.error(
+                "Uncaught thread exception in %s",
+                getattr(thread_args.thread, "name", "unknown"),
+                exc_info=(thread_args.exc_type, thread_args.exc_value, thread_args.exc_traceback),
+            )
+            try:
+                threading.__excepthook__(thread_args)
+            except Exception:  # noqa: BLE001
+                pass
+
+        sys.excepthook = handle_exception
+        threading.excepthook = handle_thread_exception
 
     try:
-        _main_impl()
+        _main_impl(
+            argv=argv,
+            external_stop_event=stop_event,
+            on_event_callback=on_event,
+            install_signal_handlers=install_signal_handlers and is_main_thread,
+        )
     except Exception as e:
         logger.error(f"Fatal error in main: {e}", exc_info=True)
         tracker = get_error_tracker()
@@ -236,7 +256,13 @@ def main() -> None:
         raise
 
 
-def _main_impl() -> None:
+def _main_impl(
+    *,
+    argv: list[str] | None = None,
+    external_stop_event: Any = None,
+    on_event_callback: Any = None,
+    install_signal_handlers: bool = True,
+) -> None:
     """Main implementation."""
     import json
     import threading
@@ -251,7 +277,7 @@ def _main_impl() -> None:
     )
 
     parser = build_parser()
-    args = _parse_args_with_config(parser)
+    args = _parse_args_with_config(parser, argv=argv)
     if args.save_config:
         _save_runtime_config(args)
 
@@ -264,6 +290,7 @@ def _main_impl() -> None:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        os.close(lock_fd)
         print(
             json.dumps(
                 {
@@ -277,6 +304,52 @@ def _main_impl() -> None:
         raise SystemExit(1) from None
     os.ftruncate(lock_fd, 0)
     os.write(lock_fd, str(os.getpid()).encode("ascii"))
+
+    try:
+        _run_daemon_loop(
+            args=args,
+            external_stop_event=external_stop_event,
+            on_event_callback=on_event_callback,
+            install_signal_handlers=install_signal_handlers,
+            json=json,
+            threading=threading,
+            time=time,
+            Path=Path,
+            os=os,
+            Notification=Notification,
+            resolve_notifier=resolve_notifier,
+            VoiceWakeService=VoiceWakeService,
+            make_wake_model_config=make_wake_model_config,
+            make_wake_runtime_config=make_wake_runtime_config,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _run_daemon_loop(
+    *,
+    args,
+    external_stop_event: Any,
+    on_event_callback: Any,
+    install_signal_handlers: bool,
+    json,
+    threading,
+    time,
+    Path,
+    os,
+    Notification,
+    resolve_notifier,
+    VoiceWakeService,
+    make_wake_model_config,
+    make_wake_runtime_config,
+) -> None:
 
     external_hotkeys = os.environ.get("RECORDIAN_HOTKEY_BACKEND") == "external"
     if not external_hotkeys:
@@ -368,6 +441,12 @@ def _main_impl() -> None:
             if event_status is not None:
                 desktop_status["value"] = event_status
         _print_json(payload)
+        if callable(on_event_callback):
+            try:
+                on_event_callback(payload)
+            except Exception:  # noqa: BLE001
+                # UI callback failure must never break dictation flow.
+                pass
         try:
             _notify(payload)
         except Exception:
@@ -523,15 +602,16 @@ def _main_impl() -> None:
 
         import signal as _signal
 
-        _signal.signal(_signal.SIGUSR1, _on_overlay_stop_signal)
-        if agent_hub is not None:
+        if install_signal_handlers:
+            _signal.signal(_signal.SIGUSR1, _on_overlay_stop_signal)
+            if agent_hub is not None:
 
-            def _on_agent_shutdown(signum, frame):
-                # Let the controller drain its own recording before closing
-                # the hub, which cancels only subprocesses it launched.
-                threading.Thread(target=exit_daemon, daemon=True).start()
+                def _on_agent_shutdown(signum, frame):
+                    # Let the controller drain its own recording before closing
+                    # the hub, which cancels only subprocesses it launched.
+                    threading.Thread(target=exit_daemon, daemon=True).start()
 
-            _signal.signal(_signal.SIGTERM, _on_agent_shutdown)
+                _signal.signal(_signal.SIGTERM, _on_agent_shutdown)
 
         if bool(getattr(args, "enable_voice_wake", False)):
             runtime_cfg = make_wake_runtime_config(args)
@@ -727,6 +807,9 @@ def _main_impl() -> None:
         }
     )
 
+    def _should_stop() -> bool:
+        return bool(stop_event.is_set() or (external_stop_event is not None and external_stop_event.is_set()))
+
     if external_hotkeys:
         from recordian.desktop_control import ControlServer
 
@@ -749,13 +832,17 @@ def _main_impl() -> None:
             on_vision_mentor=_on_vision_mentor,
             on_vision_act=_on_vision_act,
         ) as control:
-            while not stop_event.is_set():
+            while not _should_stop():
                 control.poll()
     else:
         with keyboard.Listener(on_press=_on_press, on_release=_on_release) as listener:
-            while not stop_event.is_set():
+            while not _should_stop():
                 time.sleep(0.1)
             listener.stop()
+
+    # Drain in-flight recording/postprocessing when stopped externally (e.g. app quit/reload).
+    if not stop_event.is_set():
+        exit_daemon()
 
     if voice_wake_service is not None:
         voice_wake_service.stop()

@@ -521,11 +521,14 @@ def build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 # _parse_args_with_config
 # ---------------------------------------------------------------------------
-def _parse_args_with_config(parser: argparse.ArgumentParser) -> argparse.Namespace:
+def _parse_args_with_config(
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None = None,
+) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config-path", default=DEFAULT_CONFIG_PATH)
     pre.add_argument("--no-load-config", action="store_true")
-    pre_args, _ = pre.parse_known_args()
+    pre_args, _ = pre.parse_known_args(argv)
 
     config_path = Path(pre_args.config_path).expanduser()
     if not pre_args.no_load_config and config_path.exists():
@@ -547,7 +550,7 @@ def _parse_args_with_config(parser: argparse.ArgumentParser) -> argparse.Namespa
             if defaults:
                 parser.set_defaults(**defaults)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     # Guard against invalid legacy values that may slip through argparse defaults.
     apply_namespace_runtime_normalization(
         args,
