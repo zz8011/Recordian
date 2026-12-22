@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import launchagent, menubar
+from . import launchagent, menubar, status_app
 from .audio import BACKEND as RECORD_BACKEND
 from .audio import choose_record_backend, list_audio_devices
 from .commit import BACKEND as COMMIT_BACKEND
@@ -45,17 +45,28 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(prog="recordian-macos", description="Recordian macOS 原生听写入口")
     parser.add_argument("--check", action="store_true", help="run the self-check and exit (same as `check`)")
+    parser.add_argument(
+        "--menubar",
+        action="store_true",
+        help="start the native PyObjC menu-bar app (alias for `app`)",
+    )
     _add_shared_options(parser, default="")
     # SUPPRESS on the subcommand copies: an argparse default would otherwise clobber a value given
     # before the subcommand.
     after = argparse.ArgumentParser(add_help=False)
     _add_shared_options(after, default=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
+    sub.add_parser("app", help="start the native PyObjC menu-bar status app")
     sub.add_parser("run", help="start the hotkey dictation daemon (default)")
     sub.add_parser("check", parents=[after], help="permission and connectivity self-check")
     sub.add_parser("devices", help="list AVFoundation audio devices")
     agent = sub.add_parser("launchagent", parents=[after], help="manage the login LaunchAgent")
     agent.add_argument("action", choices=["install", "uninstall", "status", "print"])
+    agent.add_argument(
+        "--app",
+        default="",
+        help="path to signed Recordian.app executable (e.g. /Applications/Recordian.app/Contents/MacOS/Recordian)",
+    )
     sub.add_parser("menubar", parents=[after], help="optional menu-bar status (needs rumps)")
     return parser
 
@@ -116,9 +127,9 @@ def run_check(*, asr_endpoint: str = "") -> tuple[bool, list[str]]:
     return ok, lines
 
 
-_COMMANDS = {"run", "check", "devices", "launchagent", "menubar"}
+_COMMANDS = {"app", "run", "check", "devices", "launchagent", "menubar"}
 # Own top-level options and how many values each takes, so a daemon flag is never mistaken for a command.
-_OWN_OPTIONS = {"--check": 0, "--asr-endpoint": 1, "--open": 1, "-h": 0, "--help": 0}
+_OWN_OPTIONS = {"--check": 0, "--menubar": 0, "--asr-endpoint": 1, "--open": 1, "-h": 0, "--help": 0}
 
 
 def _with_default_run(argv: list[str]) -> list[str]:
@@ -146,13 +157,16 @@ def main(argv: list[str] | None = None) -> int:
     to_open = str(args.open or "")
     if to_open:  # the settings shortcut wins over any subcommand
         return 0 if open_privacy_settings(to_open) else 1
-    command = args.command or ("check" if args.check else "run")
+    command = args.command or ("check" if args.check else ("app" if args.menubar else "run"))
     if command == "run":
         # Everything the daemon understands passes through untouched: flags given after `run`, and
         # (no subcommand given) every unknown flag, since the daemon's parser is the one that validates them.
         # An --asr-endpoint given before the subcommand was consumed here, so hand it back rather than drop it.
         forwarded_endpoint = ["--asr-endpoint", str(args.asr_endpoint)] if args.asr_endpoint else []
         sys.argv = [sys.argv[0], *forwarded_endpoint, *passthrough]
+    elif command == "app":
+        forwarded_endpoint = ["--asr-endpoint", str(args.asr_endpoint)] if args.asr_endpoint else []
+        return status_app.run_status_app(daemon_args=[*forwarded_endpoint, *passthrough])
     elif passthrough:
         parser.error(f"unrecognized arguments: {' '.join(passthrough)}")
     if command == "check":
@@ -165,12 +179,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{index}\t{name}")
         return 0
     if command == "launchagent":
+        app_exec = str(args.app or "").strip() or None
         if args.action == "print":
             import pprint
 
-            pprint.pprint(launchagent.build_launchagent_plist())
+            pprint.pprint(launchagent.build_launchagent_plist(app_executable=app_exec))
         elif args.action == "install":
-            print(f"installed {launchagent.install()}")
+            print(f"installed {launchagent.install(app_executable=app_exec)}")
         elif args.action == "uninstall":
             print("\n".join(launchagent.uninstall()))
         else:
