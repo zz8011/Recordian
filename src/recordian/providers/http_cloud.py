@@ -252,10 +252,12 @@ class _HttpCloudRealtimeSession:
         self._cancelled = False
         self._final_result: ASRResult | None = None
 
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+
     def _headers(self, *, content_type: str) -> dict[str, str]:
         headers = {"Content-Type": content_type}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        headers.update(self._auth_headers())
         return headers
 
     def start(self) -> dict[str, object]:
@@ -313,6 +315,7 @@ class _HttpCloudRealtimeSession:
             response = self._session.post(
                 f"{self._base_url}/api/finish",
                 params={"session_id": self._session_id},
+                headers=self._auth_headers(),
                 timeout=self._timeout_s,
             )
             response.raise_for_status()
@@ -359,6 +362,7 @@ class _HttpCloudRealtimeSession:
                 self._session.delete(
                     f"{self._base_url}/api/session",
                     params={"session_id": self._session_id},
+                    headers=self._auth_headers(),
                     timeout=min(10.0, self._timeout_s),
                 )
             except Exception:
@@ -695,89 +699,102 @@ class HttpCloudProvider(ASRProvider):
             timeout=self.timeout_s,
             stream=True,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
 
-        started = False
-        buffered = ""
-        asr_tag = "<asr_text>"
-        end_tag = "</asr_text>"
-        tagged = False
-        tag_depth = 0
-        complete = False
+            started = False
+            buffered = ""
+            asr_tag = "<asr_text>"
+            end_tag = "</asr_text>"
+            tagged = False
+            tag_depth = 0
+            complete = False
 
-        for raw_line in response.iter_lines(decode_unicode=False):
-            if not raw_line:
-                continue
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            event = json.loads(payload)
-            choices = event.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            finish_reason = choices[0].get("finish_reason")
-            if finish_reason is not None:
-                if finish_reason != "stop":
-                    raise RuntimeError("流式 ASR 响应未正常完成")
-                complete = True
-            delta = choices[0].get("delta", {})
-            if not isinstance(delta, dict):
-                continue
-            chunk = str(delta.get("content", ""))
-            if not chunk:
-                continue
-            buffered += chunk
-            while buffered:
-                markers = [(buffered.find(tag), tag) for tag in (asr_tag, end_tag) if tag in buffered]
-                if markers:
-                    index, tag = min(markers)
-                    if tag_depth and index:
-                        yield buffered[:index]
-                    if tag == asr_tag:
-                        tagged = True
-                        tag_depth += 1
-                    elif tag_depth:
-                        tag_depth -= 1
-                    else:
-                        raise RuntimeError("流式 ASR 响应包含不匹配的关闭标签")
-                    buffered = buffered[index + len(tag) :]
+            for raw_line in response.iter_lines(decode_unicode=False):
+                if not raw_line:
                     continue
-                # Keep a possible language header pending until its ASR tag
-                # or confirmed completion; the word alone does not reject text.
-                if not tagged and len(buffered) > 64 and not buffered.lstrip().startswith("language "):
-                    started = True
-                if not tagged and not started:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
                     break
-                # Markers may straddle any token/SSE boundary. Retain their
-                # possible prefixes, including an incomplete opening marker.
-                keep = max(
-                    (
-                        size
-                        for tag in (asr_tag, end_tag)
-                        for size in range(1, len(tag))
-                        if buffered.endswith(tag[:size])
-                    ),
-                    default=0,
-                )
-                safe = buffered[:-keep] if keep else buffered
-                if safe and (tag_depth or not tagged):
-                    yield safe
-                buffered = buffered[-keep:] if keep else ""
-                break
-        if not complete:
-            raise RuntimeError("流式 ASR 响应缺少正常完成标记")
-        if tag_depth:
-            raise RuntimeError("流式 ASR 响应包含未闭合的正文标签")
-        if buffered:
-            # A short plain transcript is valid, but an unfinished Qwen ASR
-            # header/opening marker must never become transcript text.
-            if any(buffered.endswith(tag[:size]) for tag in (asr_tag, end_tag) for size in range(2, len(tag))):
-                raise RuntimeError("流式 ASR 响应包含未完成的协议前缀")
-            if not tagged:
-                yield buffered
+                try:
+                    event = json.loads(payload)
+                except ValueError as exc:
+                    raise RuntimeError("流式 ASR 响应包含非法 JSON 块") from exc
+                if not isinstance(event, dict):
+                    raise RuntimeError("流式 ASR 响应块格式错误")
+                choices = event.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                finish_reason = choices[0].get("finish_reason")
+                if finish_reason is not None:
+                    if finish_reason != "stop":
+                        raise RuntimeError("流式 ASR 响应未正常完成")
+                    complete = True
+                delta = choices[0].get("delta", {})
+                if not isinstance(delta, dict):
+                    continue
+                chunk = str(delta.get("content", ""))
+                if not chunk:
+                    continue
+                buffered += chunk
+                while buffered:
+                    markers = [(buffered.find(tag), tag) for tag in (asr_tag, end_tag) if tag in buffered]
+                    if markers:
+                        index, tag = min(markers)
+                        if tag_depth and index:
+                            yield buffered[:index]
+                        if tag == asr_tag:
+                            tagged = True
+                            tag_depth += 1
+                        elif tag_depth:
+                            tag_depth -= 1
+                        else:
+                            raise RuntimeError("流式 ASR 响应包含不匹配的关闭标签")
+                        buffered = buffered[index + len(tag) :]
+                        continue
+                    # Keep a possible language header pending until its ASR tag
+                    # or confirmed completion; the word alone does not reject text.
+                    if not tagged and len(buffered) > 64 and not buffered.lstrip().startswith("language "):
+                        started = True
+                    if not tagged and not started:
+                        break
+                    # Markers may straddle any token/SSE boundary. Retain their
+                    # possible prefixes, including an incomplete opening marker.
+                    keep = max(
+                        (
+                            size
+                            for tag in (asr_tag, end_tag)
+                            for size in range(1, len(tag))
+                            if buffered.endswith(tag[:size])
+                        ),
+                        default=0,
+                    )
+                    safe = buffered[:-keep] if keep else buffered
+                    if safe and (tag_depth or not tagged):
+                        yield safe
+                    buffered = buffered[-keep:] if keep else ""
+                    break
+            if not complete:
+                raise RuntimeError("流式 ASR 响应缺少正常完成标记")
+            if tag_depth:
+                raise RuntimeError("流式 ASR 响应包含未闭合的正文标签")
+            if buffered:
+                # A short plain transcript is valid, but an unfinished Qwen ASR
+                # header/opening marker must never become transcript text.
+                if any(buffered.endswith(tag[:size]) for tag in (asr_tag, end_tag) for size in range(2, len(tag))):
+                    raise RuntimeError("流式 ASR 响应包含未完成的协议前缀")
+                if not tagged:
+                    yield buffered
+        finally:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
     @property
     def provider_name(self) -> str:
@@ -842,7 +859,12 @@ class HttpCloudProvider(ASRProvider):
             timeout_s=self.timeout_s,
         )
         response.raise_for_status()
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"ASR 后端返回了非 JSON 响应（{self.endpoint}）") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"ASR 后端返回了异常 JSON 结构（{self.endpoint}）")
         text = _coerce_asr_text(data.get("text", ""))
         detected_language = data.get("detected_language", data.get("language"))
         segments = coerce_asr_segments(data.get("segments"))

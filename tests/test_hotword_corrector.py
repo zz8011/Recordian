@@ -427,3 +427,23 @@ def test_batch_replacement_respects_newly_created_protected_spans() -> None:
 
     out3, ch3 = correct_hotwords("x://foo-x", [], replacements=[("x", "http")])
     assert (out3, ch3) == ("http://foo-x", [("x", "http")])
+
+
+def test_near_pinyin_recalls_first_syllable_variants() -> None:
+    pytest.importorskip("pypinyin")
+    from recordian.hotword_corrector import ambiguous_pinyin_span
+
+    # First-syllable confusable initial (l/n) and fuzzy initial (z/zh) must still
+    # recall when allow_near_pinyin=True (first-syllable pruning must stay off).
+    span_ln = ambiguous_pinyin_span("打开兰极洲地图", ["南极洲"], allow_near_pinyin=True)
+    assert span_ln is not None
+    assert span_ln["surface"] == "兰极洲"
+    assert span_ln["candidates"] == ["南极洲"]
+
+    span_zh = ambiguous_pinyin_span("查看自适库文档", ["知识库"], allow_near_pinyin=True)
+    assert span_zh is not None
+    assert span_zh["surface"] == "自适库"
+    assert span_zh["candidates"] == ["知识库"]
+
+    # Exact mode (allow_near_pinyin=False) must still reject first-syllable near misses.
+    assert ambiguous_pinyin_span("打开兰极洲地图", ["南极洲"], allow_near_pinyin=False) is None
