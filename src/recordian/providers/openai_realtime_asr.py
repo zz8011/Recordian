@@ -20,6 +20,11 @@ from ..models import ASRResult
 from .asr_context import ASRContextComposer
 from .base import ASRProvider, ASRProviderCapabilities, _estimate_english_ratio
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None  # type: ignore[assignment]
+
 TARGET_SAMPLE_RATE = 24000
 DEFAULT_REALTIME_PATH = "/v1/realtime"
 REALTIME_CHUNK_SIZE_SEC = 0.25
@@ -124,6 +129,18 @@ def _downsample_to_mono_floats(raw: bytes, *, channels: int) -> list[float]:
     return out
 
 
+def _downsample_to_mono_np(raw: bytes, *, channels: int) -> Any:
+    assert _np is not None
+    arr = _np.frombuffer(raw, dtype="<f4")
+    if channels > 1:
+        arr = arr.reshape(-1, channels)
+    finite = _np.isfinite(arr)
+    clamped = _np.where(finite, _np.clip(arr.astype(_np.float64), -1.0, 1.0), 0.0)
+    if channels > 1:
+        return _np.clip(clamped.sum(axis=1) * (1.0 / channels), -1.0, 1.0)
+    return clamped
+
+
 class StreamingPCM16Resampler:
     """Exact-ratio streaming float32-LE to mono PCM16-LE resampler."""
 
@@ -142,6 +159,7 @@ class StreamingPCM16Resampler:
         self._in_step = self.src_rate // gcd
         self._out_step = self.dst_rate // gcd
         self._buf: list[float] = []
+        self._np_buf: Any = _np.empty(0, dtype=_np.float64) if _np is not None else None
         self._pos_num = 0
         self._flushed = False
 
@@ -157,6 +175,11 @@ class StreamingPCM16Resampler:
         if rem_bytes:
             self._byte_tail.extend(data[-rem_bytes:])
             data = data[:-rem_bytes]
+        if not data:
+            return b""
+        if _np is not None:
+            mono = _downsample_to_mono_np(data, channels=self.channels)
+            return self._push_mono_np(mono)
         samples = _downsample_to_mono_floats(data, channels=self.channels)
         if not samples:
             return b""
@@ -165,11 +188,28 @@ class StreamingPCM16Resampler:
         self._buf.extend(samples)
         return self._drain_interpolated(flush=False)
 
+    def _push_mono_np(self, mono: Any) -> bytes:
+        assert _np is not None
+        if mono.size == 0:
+            return b""
+        if self.src_rate == self.dst_rate:
+            return bytes(_np.clip(_np.rint(mono * 32767.0), -32768.0, 32767.0).astype("<i2").tobytes())
+        self._np_buf = mono if self._np_buf.size == 0 else _np.concatenate((self._np_buf, mono))
+        return self._drain_interpolated_np(flush=False)
+
     def flush(self) -> bytes:
         if self._flushed:
             return b""
         self._flushed = True
         self._byte_tail.clear()
+        if _np is not None and self._np_buf is not None:
+            if self._np_buf.size == 0:
+                return b""
+            if self.src_rate == self.dst_rate:
+                data = bytes(_np.clip(_np.rint(self._np_buf * 32767.0), -32768.0, 32767.0).astype("<i2").tobytes())
+                self._np_buf = _np.empty(0, dtype=_np.float64)
+                return data
+            return self._drain_interpolated_np(flush=True)
         if not self._buf:
             return b""
         if self.src_rate == self.dst_rate:
@@ -182,6 +222,46 @@ class StreamingPCM16Resampler:
     def _floats_to_pcm16_bytes(samples: Sequence[float]) -> bytes:
         pcm = array.array("h", (max(-32768, min(32767, int(round(s * 32767.0)))) for s in samples))
         return pcm.tobytes()
+
+    def _drain_interpolated_np(self, *, flush: bool) -> bytes:
+        assert _np is not None
+        buf = self._np_buf
+        n = int(buf.size)
+        if n == 0:
+            return b""
+        out_step = self._out_step
+        in_step = self._in_step
+        limit_num = n * out_step if flush else (n - 1) * out_step
+        if self._pos_num >= limit_num:
+            if flush:
+                self._np_buf = _np.empty(0, dtype=_np.float64)
+                self._pos_num = 0
+            return b""
+
+        count = (limit_num - 1 - self._pos_num) // in_step + 1
+        positions = self._pos_num + _np.arange(count, dtype=_np.int64) * in_step
+        self._pos_num += count * in_step
+        idx = positions // out_step
+        rem = positions % out_step
+        a = buf[idx]
+        has_next = (rem != 0) & (idx + 1 < n)
+        if _np.any(has_next):
+            next_idx = _np.minimum(idx + 1, n - 1)
+            b = buf[next_idx]
+            vals = _np.where(has_next, a + (b - a) * (rem / float(out_step)), a)
+        else:
+            vals = a
+        pcm = _np.clip(_np.rint(vals * 32767.0), -32768.0, 32767.0).astype("<i2")
+
+        if flush:
+            self._np_buf = _np.empty(0, dtype=_np.float64)
+            self._pos_num = 0
+        else:
+            drop = self._pos_num // out_step
+            if drop > 0:
+                self._np_buf = _np.empty(0, dtype=_np.float64) if drop >= n else buf[drop:]
+                self._pos_num -= drop * out_step
+        return bytes(pcm.tobytes())
 
     def _drain_interpolated(self, *, flush: bool) -> bytes:
         n = len(self._buf)
@@ -235,6 +315,22 @@ def wav_file_to_pcm24k_mono(path: Path) -> bytes:
                     rate = wf.getframerate()
                     raw = wf.readframes(wf.getnframes())
                     if sampwidth == 2 and channels > 0 and rate > 0:
+                        if _np is not None:
+                            i16 = _np.frombuffer(raw, dtype="<i2")
+                            usable = i16.size - (i16.size % channels)
+                            if usable <= 0:
+                                return b""
+                            floats_np = i16[:usable].astype(_np.float64) / 32768.0
+                            if channels > 1:
+                                floats_np = _np.clip(
+                                    floats_np.reshape(-1, channels).sum(axis=1) * (1.0 / channels),
+                                    -1.0,
+                                    1.0,
+                                )
+                            resampler = StreamingPCM16Resampler(
+                                src_rate=rate, dst_rate=TARGET_SAMPLE_RATE, channels=1
+                            )
+                            return resampler._push_mono_np(floats_np) + resampler.flush()
                         samples_i16 = array.array("h")
                         samples_i16.frombytes(raw)
                         floats = array.array("f", (s / 32768.0 for s in samples_i16))
@@ -443,8 +539,22 @@ class OpenAIRealtimeSession:
 
     def _enqueue(self, item: bytes | None, *, block: bool, timeout: float | None = None) -> None:
         if block:
-            self._send_queue.put(item, block=True, timeout=timeout)
-            return
+            deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+            while True:
+                self._check_error()
+                if self._closed:
+                    raise OpenAIRealtimeProtocolError("openai-realtime session is closed")
+                wait_s = 0.05
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("openai-realtime send queue timed out")
+                    wait_s = min(wait_s, remaining)
+                try:
+                    self._send_queue.put(item, block=True, timeout=wait_s)
+                    return
+                except queue.Full:
+                    continue
         try:
             self._send_queue.put_nowait(item)
         except queue.Full:
@@ -586,7 +696,10 @@ class OpenAIRealtimeSession:
 
     def _check_error(self) -> None:
         with self._lock:
+            cancelled = self._cancelled
             err = self._error
+        if cancelled:
+            raise RuntimeError("openai-realtime session was cancelled")
         if err is not None:
             raise OpenAIRealtimeProtocolError(err)
 
@@ -671,6 +784,12 @@ class OpenAIRealtimeSession:
 
     def _force_close(self) -> None:
         self._closed = True
+        # Drain queued frames so any finish()/push_pcm16() blocked on put() unblocks immediately.
+        while True:
+            try:
+                self._send_queue.get_nowait()
+            except queue.Empty:
+                break
         try:
             self._send_queue.put_nowait(None)
         except queue.Full:
@@ -682,6 +801,12 @@ class OpenAIRealtimeSession:
                 ws.close()
             except Exception:  # noqa: BLE001
                 pass
+            shutdown = getattr(ws, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
         self._done.set()
 
     @property

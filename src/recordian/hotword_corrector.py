@@ -37,6 +37,7 @@ _CJK_RUN_RE = re.compile(r"[一-鿿]+")
 _CJK_CHAR_RE = re.compile(r"^[一-鿿]+$")
 _VARIANT_RE = re.compile(r"[\s._-]+")
 _VARIANT_TRANS = str.maketrans("", "", " \t\n\r\f\v._-")
+_ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 # Conservative boundaries for what we consider a correctable hotword.
 _MIN_TERM_LEN = 2
@@ -59,12 +60,14 @@ _NEGATION_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9]*(?:[ ._-][A-Za-z0-9]+)*|[一-鿿]{1,8})"
 )
 _BATCH_PROTECTED_DELIMS = frozenset("`_(:/.@ \t\r\n")
+_BATCH_SHIFT_UNSAFE_DELIMS = frozenset("`_(:/.@ \t\r\n,")
 _BATCH_CJK_NUM_CHARS = frozenset("零〇一二两三四五六七八九十百千万亿")
 _BATCH_NEGATION_CHARS = frozenset("不要是没有可以会能并未别")
 _ASCII_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _ASCII_LETTER_OR_UNDERSCORE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _MATCH_SPAN = re.Match.span
 _MATCH_SPAN_GROUP1 = methodcaller("span", 1)
+_MISSING = object()
 
 
 def _overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
@@ -93,6 +96,29 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
         else:
             merged.append((begin, stop))
     return merged
+
+
+def _shift_protected_spans(
+    spans: list[tuple[int, int]],
+    edits: list[tuple[int, int, int]],
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Shift disjoint sorted protected spans after non-overlapping *(start, end, new_len)* edits."""
+    if not spans or not edits:
+        return spans, [b for b, _ in spans]
+    shifted: list[tuple[int, int]] = []
+    starts: list[int] = []
+    delta = 0
+    e_idx = 0
+    num_edits = len(edits)
+    for sb, se in spans:
+        while e_idx < num_edits and edits[e_idx][1] <= sb:
+            es, ee, new_len = edits[e_idx]
+            delta += new_len - (ee - es)
+            e_idx += 1
+        nb = sb + delta
+        shifted.append((nb, se + delta))
+        starts.append(nb)
+    return shifted, starts
 
 
 def _protected_spans_with_starts(text: str) -> tuple[list[tuple[int, int]], list[int]]:
@@ -241,10 +267,13 @@ def _allowed_ascii_edits(compact_key: str, max_ascii_edits: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class _AsciiHotwordIndex:
-    """Pre-compiled exact + SymSpell 1-delete index preserving lexicon priority order."""
+    """Pre-compiled exact + multi-word + SymSpell 1-delete index preserving lexicon priority order."""
 
     targets: tuple[tuple[str, str], ...]
     exact_map: dict[str, str]
+    multiword_exact_map: dict[int, dict[str, str]]
+    multiword_lengths: tuple[int, ...]
+    multiword_first_words: frozenset[str]
     full_eligible: dict[str, tuple[int, str]]
     del1_index: dict[str, list[tuple[int, str, str]]]
     by_len_eligible: dict[int, list[tuple[int, str, str]]]
@@ -255,6 +284,8 @@ class _AsciiHotwordIndex:
 def _build_ascii_index(ascii_terms: list[str] | tuple[str, ...]) -> _AsciiHotwordIndex:
     targets = tuple((_hotword_variant_key(term), term) for term in ascii_terms)
     exact_map: dict[str, str] = {}
+    multiword_exact_map: dict[int, dict[str, str]] = {}
+    multiword_first_words: set[str] = set()
     full_eligible: dict[str, tuple[int, str]] = {}
     del1_index: dict[str, list[tuple[int, str, str]]] = {}
     by_len_eligible: dict[int, list[tuple[int, str, str]]] = {}
@@ -264,6 +295,11 @@ def _build_ascii_index(ascii_terms: list[str] | tuple[str, ...]) -> _AsciiHotwor
     for idx, (tkey, canonical) in enumerate(targets):
         if tkey not in exact_map:
             exact_map[tkey] = canonical
+        if " " in canonical:
+            words = _ASCII_WORD_RE.findall(canonical)
+            if len(words) >= 2:
+                multiword_exact_map.setdefault(len(words), {}).setdefault(tkey, canonical)
+                multiword_first_words.add(_hotword_variant_key(words[0]))
         tlen = len(tkey)
         if tlen < _ASCII_EDIT_MIN_LEN:
             continue
@@ -284,6 +320,9 @@ def _build_ascii_index(ascii_terms: list[str] | tuple[str, ...]) -> _AsciiHotwor
     return _AsciiHotwordIndex(
         targets=targets,
         exact_map=exact_map,
+        multiword_exact_map=multiword_exact_map,
+        multiword_lengths=tuple(sorted(multiword_exact_map, reverse=True)),
+        multiword_first_words=frozenset(multiword_first_words),
         full_eligible=full_eligible,
         del1_index=del1_index,
         by_len_eligible=by_len_eligible,
@@ -364,85 +403,171 @@ def _match_fuzzy_general(index: _AsciiHotwordIndex, candidate_key: str, max_asci
     return best_canon
 
 
-def _correct_ascii_pass_indexed(
-    text: str,
-    index: _AsciiHotwordIndex,
-    pattern: re.Pattern[str],
-    *,
-    max_ascii_edits: int,
-    changes: list[tuple[str, str]],
-    protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None,
-    memo: dict[str, str | None] | None = None,
-) -> tuple[str, bool, tuple[list[tuple[int, int]], list[int]] | None]:
-    exact_map = index.exact_map
-    # A verdict depends on (index, max_ascii_edits, surface) only, so resolve each
-    # distinct surface once; repeated words in one utterance never re-run fuzzy matching.
-    seen: dict[str, str | None] = memo if memo is not None else {}
-    surfaces = set(pattern.findall(text))
-    for candidate in surfaces - seen.keys():
-        candidate_key = _hotword_variant_key(candidate)
-        canonical = exact_map.get(candidate_key) if candidate_key else None
-        if canonical is None and max_ascii_edits > 0:
-            canonical = _match_fuzzy_general(index, candidate_key, max_ascii_edits)
-        seen[candidate] = canonical
-    if not any(seen.get(candidate) not in (None, candidate) for candidate in surfaces):
-        return text, False, protected_cache
-
-    spans, starts = protected_cache if protected_cache is not None else _protected_spans_with_starts(text)
-    replacements: list[tuple[int, int, str]] = []
-    hits = [m for m in pattern.finditer(text) if seen.get(m.group(0)) not in (None, m.group(0))]
-    for match in hits:
-        candidate = match.group(0)
-        start, end = match.span()
-        if spans and _overlaps_sorted(start, end, spans, starts):
-            continue
-        replacements.append((start, end, seen[candidate]))
-        changes.append((candidate, seen[candidate]))
-
-    if not replacements:
-        return text, False, (spans, starts)
-
-    out_parts: list[str] = []
-    cursor = 0
-    for start, end, canonical in replacements:
-        out_parts.append(text[cursor:start])
-        out_parts.append(canonical)
-        cursor = end
-    out_parts.append(text[cursor:])
-    return "".join(out_parts), True, (spans, starts)
-
-
 def _correct_ascii_indexed(
     text: str,
     index: _AsciiHotwordIndex,
     *,
     max_ascii_edits: int,
     changes: list[tuple[str, str]],
+    protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None,
 ) -> str:
     if not index.targets:
         return text
 
+    exact_map = index.exact_map
     memo: dict[str, str | None] = {}
-    text, changed1, cached = _correct_ascii_pass_indexed(
-        text,
-        index,
-        _ASCII_RUN_RE,
-        max_ascii_edits=max_ascii_edits,
-        changes=changes,
-        memo=memo,
-    )
-    if not changed1 and " " not in text:
+    pending_whole: list[tuple[int, int, str, str]] = []
+    spaced_runs: list[tuple[int, int, str]] = []
+
+    for match in _ASCII_RUN_RE.finditer(text):
+        run = match.group(0)
+        replacement = memo.get(run, _MISSING)
+        if replacement is _MISSING:
+            candidate_key = run.lower().translate(_VARIANT_TRANS)
+            canonical = exact_map.get(candidate_key) if candidate_key else None
+            if canonical is None and max_ascii_edits > 0:
+                fuzzy_hit = _match_fuzzy_general(index, candidate_key, max_ascii_edits)
+                if fuzzy_hit is not None and not (
+                    " " in run and " " not in fuzzy_hit and any(len(tok) == 1 for tok in run.split())
+                ):
+                    canonical = fuzzy_hit
+            memo[run] = canonical
+            replacement = canonical
+        if replacement is not None and replacement != run:
+            pending_whole.append((match.start(), match.end(), run, replacement))  # type: ignore[arg-type]
+        elif " " in run:
+            spaced_runs.append((match.start(), match.end(), run))
+
+    spans_cache = protected_cache
+    whole_edits: list[tuple[int, int, str]] = []
+    whole_changes: list[tuple[str, str]] = []
+    if pending_whole:
+        if spans_cache is None:
+            spans_cache = _protected_spans_with_starts(text)
+        spans, starts = spans_cache
+        for start, end, run, canonical in pending_whole:
+            if spans and _overlaps_sorted(start, end, spans, starts):
+                if " " in run:
+                    spaced_runs.append((start, end, run))
+                continue
+            whole_edits.append((start, end, canonical))
+            whole_changes.append((run, canonical))
+    if len(spaced_runs) > 1 and pending_whole:
+        spaced_runs.sort()
+
+    mw_edits: list[tuple[int, int, str]] = []
+    mw_changes: list[tuple[str, str]] = []
+    word_edits: list[tuple[int, int, str]] = []
+    word_changes: list[tuple[str, str]] = []
+
+    if spaced_runs:
+        mw_lengths = index.multiword_lengths
+        mw_min_words = mw_lengths[-1] if mw_lengths else 0
+        mw_map = index.multiword_exact_map
+        first_words = index.multiword_first_words
+        run_analysis_cache: dict[
+            str,
+            tuple[
+                list[tuple[int, int, str]],
+                list[tuple[int, int, str, str | None]],
+            ],
+        ] = {}
+
+        for origin, _run_end, run in spaced_runs:
+            cached_run = run_analysis_cache.get(run)
+            if cached_run is None:
+                words = list(_ASCII_WORD_RE.finditer(run))
+                num_words = len(words)
+                rel_mw: list[tuple[int, int, str]] = []
+                if mw_lengths and num_words >= mw_min_words:
+                    wkeys = [w.group(0).lower().translate(_VARIANT_TRANS) for w in words]
+                    i = 0
+                    while i < num_words:
+                        if wkeys[i] not in first_words:
+                            i += 1
+                            continue
+                        matched = False
+                        for k in mw_lengths:
+                            if i + k > num_words:
+                                continue
+                            canonical = mw_map[k].get("".join(wkeys[i : i + k]))
+                            if canonical is None:
+                                continue
+                            rel_mw.append((words[i].start(), words[i + k - 1].end(), canonical))
+                            i += k
+                            matched = True
+                            break
+                        if not matched:
+                            i += 1
+
+                rel_words: list[tuple[int, int, str, str | None]] = []
+                for w in words:
+                    w_str = w.group(0)
+                    w_repl = memo.get(w_str, _MISSING)
+                    if w_repl is _MISSING:
+                        w_key = w_str.lower().translate(_VARIANT_TRANS)
+                        w_canon = exact_map.get(w_key) if w_key else None
+                        if w_canon is None and max_ascii_edits > 0:
+                            w_canon = _match_fuzzy_general(index, w_key, max_ascii_edits)
+                        memo[w_str] = w_canon
+                        w_repl = w_canon
+                    if w_repl is not None and w_repl != w_str:
+                        rel_words.append((w.start(), w.end(), w_str, w_repl))  # type: ignore[arg-type]
+
+                cached_run = (rel_mw, rel_words)
+                run_analysis_cache[run] = cached_run
+
+            rel_mw, rel_words = cached_run
+            covered_mw: list[tuple[int, int]] = []
+            if rel_mw:
+                if spans_cache is None:
+                    spans_cache = _protected_spans_with_starts(text)
+                spans, starts = spans_cache
+                for rs, re_, canonical in rel_mw:
+                    abs_s = origin + rs
+                    abs_e = origin + re_
+                    if spans and _overlaps_sorted(abs_s, abs_e, spans, starts):
+                        continue
+                    covered_mw.append((rs, re_))
+                    surface = run[rs:re_]
+                    if surface != canonical:
+                        mw_edits.append((abs_s, abs_e, canonical))
+                        mw_changes.append((surface, canonical))
+
+            if rel_words:
+                if spans_cache is None:
+                    spans_cache = _protected_spans_with_starts(text)
+                spans, starts = spans_cache
+                for ws, we, w_str, w_repl in rel_words:
+                    if covered_mw and any(ws < ce and cs < we for cs, ce in covered_mw):
+                        continue
+                    abs_s = origin + ws
+                    abs_e = origin + we
+                    if spans and _overlaps_sorted(abs_s, abs_e, spans, starts):
+                        continue
+                    word_edits.append((abs_s, abs_e, w_repl))  # type: ignore[arg-type]
+                    word_changes.append((w_str, w_repl))  # type: ignore[arg-type]
+
+    if not whole_edits and not mw_edits and not word_edits:
         return text
-    text, _changed2, _cached2 = _correct_ascii_pass_indexed(
-        text,
-        index,
-        _ASCII_WORD_RE,
-        max_ascii_edits=max_ascii_edits,
-        changes=changes,
-        protected_cache=None if changed1 else cached,
-        memo=memo,
-    )
-    return text
+
+    changes.extend(whole_changes)
+    changes.extend(mw_changes)
+    changes.extend(word_changes)
+    all_edits = whole_edits + mw_edits + word_edits
+    if len(all_edits) > 1 and (mw_edits or word_edits) and whole_edits:
+        all_edits.sort()
+    elif len(all_edits) > 1 and mw_edits and word_edits:
+        all_edits.sort()
+
+    out_parts: list[str] = []
+    cursor = 0
+    for start, end, canonical in all_edits:
+        out_parts.append(text[cursor:start])
+        out_parts.append(canonical)
+        cursor = end
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
 
 
 def _correct_ascii(
@@ -800,8 +925,12 @@ def apply_lexicon_replacements(
         if not src or src == dst or src not in updated:
             continue
         if src.isascii():
-            pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(src)}(?![A-Za-z0-9])")
-            next_text, count = pattern.subn(dst, updated)
+            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(src)}(?![A-Za-z0-9_])")
+
+            def _literal_replacement(_match: re.Match[str], repl: str = dst) -> str:
+                return repl
+
+            next_text, count = pattern.subn(_literal_replacement, updated)
         else:
             count = updated.count(src)
             next_text = updated.replace(src, dst) if count else updated
@@ -823,38 +952,62 @@ def _dst_safe_for_batch(src: str, dst: str) -> bool:
     return not dst.lower().startswith(("http", "www")) and not src.isspace()
 
 
+def _token_safe_for_span_shift(token: str) -> bool:
+    """Return True when *token* cannot create, destroy, or bridge protected spans."""
+    if not token:
+        return False
+    for ch in token:
+        if ch in _BATCH_SHIFT_UNSAFE_DELIMS or ch.isdigit() or ch in _BATCH_CJK_NUM_CHARS or ch in _BATCH_NEGATION_CHARS:
+            return False
+    return not token.lower().startswith(("http", "www"))
+
+
+def _fast_ascii_lower(text: str) -> str:
+    """Fast length-preserving lowercasing for offset-accurate substring search."""
+    lowered = text.lower()
+    if len(lowered) == len(text):
+        return lowered
+    return text.translate(_ASCII_LOWER_TRANS)
+
+
 @lru_cache(maxsize=64)
 def _compile_replacements(
     pairs_key: tuple[tuple[str, str], ...],
-) -> tuple[tuple[str, str, bool, str, bool], ...]:
+) -> tuple[tuple[str, str, bool, bool, str, bool, bool, str], ...]:
     ordered = sorted(pairs_key, key=lambda pair: len(pair[0]), reverse=True)
-    out: list[tuple[str, str, bool, str, bool]] = []
+    out: list[tuple[str, str, bool, bool, str, bool, bool, str]] = []
     for src, dst in ordered:
         if not src or src == dst:
             continue
         ascii_src = src.isascii()
-        needle = src.lower() if ascii_src else src
-        out.append((src, dst, ascii_src, needle, _dst_safe_for_batch(src, dst)))
+        casefold_ascii = ascii_src or any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in src)
+        needle = _fast_ascii_lower(src) if casefold_ascii else src
+        batch_ok = _dst_safe_for_batch(src, dst)
+        shift_ok = batch_ok and _token_safe_for_span_shift(src) and _token_safe_for_span_shift(dst)
+        out.append((src, dst, ascii_src, casefold_ascii, needle, batch_ok, shift_ok, _fast_ascii_lower(dst)))
     return tuple(out)
 
 
-def _replace_outside_protected(
+def _replace_outside_protected_with_cache(
     text: str,
     replacements: list[tuple[str, str]],
-) -> tuple[str, list[tuple[str, str]]]:
-    """Explicit replacements that skip protected spans. Longest source first."""
+) -> tuple[str, list[tuple[str, str]], tuple[list[tuple[int, int]], list[int]] | None]:
+    """Explicit replacements that skip protected spans, returning updated protected-span cache."""
     if not text or not replacements:
-        return text, []
+        return text, [], None
     changes: list[tuple[str, str]] = []
     updated = text
-    compiled = _compile_replacements(tuple((str(s), str(d)) for s, d in replacements))
+    try:
+        compiled = _compile_replacements(tuple(replacements))
+    except TypeError:
+        compiled = _compile_replacements(tuple((str(s), str(d)) for s, d in replacements))
     lower_cache: str | None = None
     protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None
 
-    for src, dst, ascii_src, needle, batch_mode in compiled:
-        if ascii_src:
+    for src, dst, ascii_src, casefold_ascii, needle, batch_mode, shift_ok, dst_lower in compiled:
+        if casefold_ascii:
             if lower_cache is None:
-                lower_cache = updated.lower()
+                lower_cache = _fast_ascii_lower(updated)
             haystack = lower_cache
         else:
             haystack = updated
@@ -862,6 +1015,7 @@ def _replace_outside_protected(
             continue
 
         use_batch = batch_mode and "@" not in updated
+        can_shift = use_batch and shift_ok
         batch_edits: list[tuple[int, int]] = []
         search_from = 0
         src_first_word = src[0] in _ASCII_WORD_CHARS
@@ -877,7 +1031,7 @@ def _replace_outside_protected(
                 continue
             if protected_cache is None:
                 protected_cache = _protected_spans_with_starts(updated)
-                spans, starts = protected_cache
+            spans, starts = protected_cache
             # Boundary and overlap tests are inlined: this loop runs per occurrence.
             slot = bisect_right(starts, end - 1) - 1
             blocked = slot >= 0 and spans[slot][1] > index
@@ -900,6 +1054,8 @@ def _replace_outside_protected(
                 search_from = index + 1
                 continue
             if use_batch:
+                if can_shift and end < len(updated) and ("://" in updated[end : end + 5] or "." in updated[end : end + 3]):
+                    can_shift = False
                 batch_edits.append((index, end))
                 changes.append((actual, dst))
                 search_from = end
@@ -908,20 +1064,44 @@ def _replace_outside_protected(
                 changes.append((actual, dst))
                 lower_cache = None
                 protected_cache = None
-                haystack = updated.lower() if ascii_src else updated
+                haystack = _fast_ascii_lower(updated) if casefold_ascii else updated
                 search_from = index + len(dst)
 
         if batch_edits:
             parts: list[str] = []
+            lower_parts: list[str] | None = [] if lower_cache is not None else None
             cur = 0
             for start, end in batch_edits:
                 parts.append(updated[cur:start])
                 parts.append(dst)
+                if lower_parts is not None and lower_cache is not None:
+                    lower_parts.append(lower_cache[cur:start])
+                    lower_parts.append(dst_lower)
                 cur = end
             parts.append(updated[cur:])
             updated = "".join(parts)
-            lower_cache = None
-            protected_cache = None
+            if lower_parts is not None and lower_cache is not None:
+                lower_parts.append(lower_cache[cur:])
+                lower_cache = "".join(lower_parts)
+            else:
+                lower_cache = None
+            if can_shift and protected_cache is not None:
+                dst_len = len(dst)
+                protected_cache = _shift_protected_spans(
+                    protected_cache[0],
+                    [(s, e, dst_len) for s, e in batch_edits],
+                )
+            else:
+                protected_cache = None
+    return updated, changes, protected_cache
+
+
+def _replace_outside_protected(
+    text: str,
+    replacements: list[tuple[str, str]],
+) -> tuple[str, list[tuple[str, str]]]:
+    """Explicit replacements that skip protected spans. Longest source first."""
+    updated, changes, _cache = _replace_outside_protected_with_cache(text, replacements)
     return updated, changes
 
 
@@ -1098,13 +1278,20 @@ def correct_hotwords(
 
     changes: list[tuple[str, str]] = []
     corrected = text
+    protected_cache: tuple[list[tuple[int, int]], list[int]] | None = None
     if replacements:
-        corrected, replacement_changes = _replace_outside_protected(corrected, replacements)
+        corrected, replacement_changes, protected_cache = _replace_outside_protected_with_cache(corrected, replacements)
         changes.extend(replacement_changes)
 
     if not hotwords:
         return corrected, changes
 
     index = _compile_hotword_index(tuple(map(str, hotwords)))
-    corrected = _correct_ascii_indexed(corrected, index, max_ascii_edits=max_ascii_edits, changes=changes)
+    corrected = _correct_ascii_indexed(
+        corrected,
+        index,
+        max_ascii_edits=max_ascii_edits,
+        changes=changes,
+        protected_cache=protected_cache,
+    )
     return corrected, changes

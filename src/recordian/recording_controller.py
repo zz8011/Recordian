@@ -541,12 +541,17 @@ def build_ptt_hotkey_handlers(
     def _start_recording(trigger_source: str = "hotkey") -> bool:
         nonlocal committer
         now = time.monotonic()
-        last_trigger = float(cast(float, _get_state("last_trigger")))
-        if now - last_trigger < cooldown_s:
-            return False
-        _set_state("last_trigger", now)
-
-        if not lock.acquire(blocking=False):
+        busy = False
+        with state_lock:
+            last_trigger = float(cast(float, state.get("last_trigger", 0.0)))
+            if now - last_trigger < cooldown_s:
+                return False
+            if not lock.acquire(blocking=False):
+                # Busy rejection must not overwrite last_trigger / extend cooldown.
+                busy = True
+            else:
+                state["last_trigger"] = now
+        if busy:
             on_busy({"event": "busy", "reason": "dictation_in_progress"})
             return False
 
@@ -632,6 +637,9 @@ def build_ptt_hotkey_handlers(
             level_stop = threading.Event()
             _set_state("level_stop", level_stop)
             # Security invariant lives in wake_session_monitor: owner_audio_chunks uses deque(maxlen=100).
+            def _stop_wake_recording(_handle: object = record_handle) -> bool:
+                return _stop_recording(expected_handle=_handle)
+
             start_wake_session_monitor(
                 WakeSessionMonitorContext(
                     args=capture_args,
@@ -641,7 +649,9 @@ def build_ptt_hotkey_handlers(
                     get_state=_get_state,
                     set_state=_set_state,
                     resolve_hotwords=_resolve_hotwords,
-                    stop_recording=_stop_recording,
+                    # Bind to this exact record_handle so a delayed auto-stop from
+                    # a finished voice-wake turn can never kill a newer recording.
+                    stop_recording=_stop_wake_recording,
                     normalize_final_text=_normalize_final_text,
                     on_state=on_state,
                 )
@@ -1162,12 +1172,21 @@ def build_ptt_hotkey_handlers(
                 _set_state("agent_capture", None)
                 if not completed:
                     _safe_cleanup_temp_dir(_temp_dir)
-                    _set_state("processing_thread", None)
+                    current = threading.current_thread()
+                    with state_lock:
+                        if state.get("processing_thread") is current:
+                            state["processing_thread"] = None
                 try:
                     if agent_hub is not None:
                         agent_hub.end_capture(agent_capture)
                 finally:
                     lock.release()
+
+            def _clear_processing_thread_if_owned() -> None:
+                current = threading.current_thread()
+                with state_lock:
+                    if state.get("processing_thread") is current:
+                        state["processing_thread"] = None
 
             try:
                 for payload in deferred_results:
@@ -1179,7 +1198,7 @@ def build_ptt_hotkey_handlers(
                         pass
             finally:
                 _safe_cleanup_temp_dir(_temp_dir)
-                _set_state("processing_thread", None)
+                _clear_processing_thread_if_owned()
 
         try:
             processing_thread = threading.Thread(target=_worker, name="recordian-postprocess")

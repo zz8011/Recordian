@@ -48,12 +48,7 @@ _FINISH_CHUNK_S = 150.0
 _BUSY_RETRY_S = 0.25
 
 
-def f32le_to_pcm16le(raw: bytes) -> bytes:
-    """f32le/16k/mono worker audio -> PCM16 LE (stdlib only, clipped)."""
-    if not raw:
-        return b""
-    if len(raw) % 4 != 0:
-        raise ValueError(f"f32le audio must be a multiple of 4 bytes, got {len(raw)}")
+def _f32le_to_pcm16le_stdlib(raw: bytes) -> bytes:
     samples = struct.unpack(f"<{len(raw) // 4}f", raw)
     pcm = array.array("h")
     append = pcm.append
@@ -69,6 +64,27 @@ def f32le_to_pcm16le(raw: bytes) -> bytes:
     if struct.pack("=h", 1) != struct.pack("<h", 1):
         pcm.byteswap()
     return pcm.tobytes()
+
+
+def f32le_to_pcm16le(raw: bytes) -> bytes:
+    """f32le/16k/mono worker audio -> PCM16 LE (clipped; numpy fast path with stdlib fallback)."""
+    if not raw:
+        return b""
+    if len(raw) % 4 != 0:
+        raise ValueError(f"f32le audio must be a multiple of 4 bytes, got {len(raw)}")
+    try:
+        import numpy as np
+    except ImportError:
+        return _f32le_to_pcm16le_stdlib(raw)
+    samples = np.frombuffer(raw, dtype="<f4")
+    finite = np.isfinite(samples)
+    # Match stdlib float64 multiplication + truncation toward zero bit-for-bit.
+    scaled = np.where(finite, samples.astype(np.float64) * 32767.0, 0.0)
+    pcm = np.trunc(np.clip(scaled, -32767.0, 32767.0)).astype("<i2")
+    below_neg_one = finite & (samples < -1.0)
+    if np.any(below_neg_one):
+        pcm = np.where(below_neg_one, np.int16(-32768), pcm).astype("<i2", copy=False)
+    return bytes(pcm.tobytes())
 
 
 def pcm16le_to_wav_bytes(pcm: bytes, *, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -109,6 +125,8 @@ class QwenServiceASRProvider(ASRProvider):
         self.preview_max_audio_s = float(preview_max_audio_s)
         self.preview_timeout_s = float(preview_timeout_s)
         self._http_session = http_session
+        self._session_lock = threading.Lock()
+        self._thread_local = threading.local()
         self._token: str | None = None
 
     @property
@@ -127,23 +145,38 @@ class QwenServiceASRProvider(ASRProvider):
     # -- transport ---------------------------------------------------------
 
     def _session(self):  # noqa: ANN202 - requests.Session, lazily imported like http_cloud
-        if self._http_session is None:
+        if self._http_session is not None:
+            return self._http_session
+        # requests.Session is not thread-safe: isolate preview and finish threads.
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
             import requests
 
-            self._http_session = requests.Session()
-        return self._http_session
+            session = requests.Session()
+            self._thread_local.session = session
+        return session
 
     def _auth_headers(self) -> dict[str, str]:
-        if self._token is None:
-            self._token = ""
-            if self.token_file:
-                path = Path(self.token_file).expanduser()
-                if path.exists():
-                    self._token = load_private_token(str(path))
-        return {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        with self._session_lock:
+            if self._token is None:
+                self._token = ""
+                if self.token_file:
+                    path = Path(self.token_file).expanduser()
+                    if path.exists():
+                        self._token = load_private_token(str(path))
+            token = self._token
+        return {"Authorization": f"Bearer {token}"} if token else {}
 
-    def _post_transcribe(self, wav_bytes: bytes, hotwords: list[str], *, timeout_s: float) -> dict:
-        """POST one decode; 429 (service busy) retries until the deadline."""
+    def _post_transcribe(
+        self,
+        wav_bytes: bytes,
+        hotwords: list[str],
+        *,
+        timeout_s: float,
+        cancel_event: threading.Event | None = None,
+        external_cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """POST one decode; 429 (service busy) retries until the deadline or cancellation."""
         payload = {
             "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
             "hotwords": list(hotwords),
@@ -151,6 +184,10 @@ class QwenServiceASRProvider(ASRProvider):
         }
         deadline = time.monotonic() + timeout_s
         while True:
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                external_cancel_event is not None and external_cancel_event.is_set()
+            ):
+                raise RuntimeError("qwen-asr-service session was cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"qwen-asr-service did not accept the request within {timeout_s:.0f}s")
@@ -159,16 +196,27 @@ class QwenServiceASRProvider(ASRProvider):
                     f"{self.endpoint}/transcribe",
                     json=payload,
                     headers=self._auth_headers(),
-                    timeout=max(1.0, remaining),
+                    timeout=max(0.1, remaining),
                 )
             except Exception as exc:  # noqa: BLE001 - normalised for the pipeline's error surface
                 raise RuntimeError(f"qwen-asr-service unreachable: {type(exc).__name__}") from exc
             if response.status_code == 429:
-                time.sleep(min(_BUSY_RETRY_S, max(0.0, deadline - time.monotonic())))
+                wait_s = min(_BUSY_RETRY_S, max(0.0, deadline - time.monotonic()))
+                if cancel_event is not None:
+                    if cancel_event.wait(wait_s):
+                        raise RuntimeError("qwen-asr-service session was cancelled")
+                elif external_cancel_event is not None:
+                    if external_cancel_event.wait(wait_s):
+                        raise RuntimeError("qwen-asr-service session was cancelled")
+                else:
+                    time.sleep(wait_s)
                 continue
             if response.status_code != 200:
                 raise RuntimeError(f"qwen-asr-service request failed: HTTP {response.status_code}")
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise RuntimeError("qwen-asr-service returned a malformed response") from exc
             if not isinstance(data, dict) or not isinstance(data.get("text"), str):
                 raise RuntimeError("qwen-asr-service returned a malformed response")
             return data
@@ -235,6 +283,8 @@ class _QwenServiceRealtimeSession:
         self._started_at = time.perf_counter()
         self._preview_thread: threading.Thread | None = None
         self._preview_wake = threading.Event()
+        self._preview_stop = threading.Event()
+        self._abort_event = threading.Event()
         self._last_preview_started = 0.0
         self._last_preview_covered_s = 0.0
 
@@ -267,37 +317,45 @@ class _QwenServiceRealtimeSession:
         thread.start()
 
     def _preview_loop(self) -> None:
-        while True:
+        while not self._preview_stop.is_set():
             self._preview_wake.wait(timeout=0.25)
             self._preview_wake.clear()
             with self._lock:
-                if self._cancelled or self._finishing or self._finished:
+                if self._cancelled or self._finishing or self._finished or self._preview_stop.is_set():
                     return
                 total_s = self._audio_seconds_locked()
                 new_s = total_s - self._last_preview_covered_s
+                now = time.monotonic()
                 due = (
                     total_s <= self._provider.preview_max_audio_s
                     and new_s >= self._provider.preview_min_new_s
-                    and (time.monotonic() - self._last_preview_started) >= self._provider.preview_interval_s
+                    and (now - self._last_preview_started) >= self._provider.preview_interval_s
                 )
-                snapshot = bytes(self._pcm) if due else None
+                if due:
+                    self._last_preview_started = now
+                    snapshot = bytes(self._pcm)
+                else:
+                    snapshot = None
             if snapshot is None:
-                if self._cancelled or self._finishing:
+                if self._cancelled or self._finishing or self._preview_stop.is_set():
                     return
                 continue
-            self._last_preview_started = time.monotonic()
             covered_s = len(snapshot) / 2.0 / SAMPLE_RATE
             try:
                 data = self._provider._post_transcribe(
                     pcm16le_to_wav_bytes(snapshot),
                     self._hotwords,
                     timeout_s=self._provider.preview_timeout_s,
+                    cancel_event=self._preview_stop,
+                    external_cancel_event=self._cancel_event,
                 )
             except Exception:  # noqa: BLE001 - previews are best-effort by design
+                if self._preview_stop.is_set():
+                    return
                 logger.debug("qwen-asr-service preview decode failed", exc_info=True)
                 continue
             with self._lock:
-                if self._cancelled or self._finishing or self._finished:
+                if self._cancelled or self._finishing or self._finished or self._preview_stop.is_set():
                     return
                 self._last_preview_covered_s = covered_s
                 text = str(data.get("text") or "").strip()
@@ -315,6 +373,8 @@ class _QwenServiceRealtimeSession:
             self._finished = True
             self._finishing = True
             pcm = bytes(self._pcm)
+        # Immediately stop any preview 429 retry loop so it cannot steal the single GPU slot.
+        self._preview_stop.set()
         self._preview_wake.set()
         if not pcm:
             return ASRResult(text="", model_name=self._provider.provider_name, metadata={"source": "qwen_asr_service"})
@@ -325,12 +385,18 @@ class _QwenServiceRealtimeSession:
         decode_total = 0.0
         for offset in range(0, len(pcm), chunk_bytes):
             # 取消后不再占用单槽服务去解码剩余分块。
-            if self._cancelled or (self._cancel_event is not None and self._cancel_event.is_set()):
+            if (
+                self._cancelled
+                or self._abort_event.is_set()
+                or (self._cancel_event is not None and self._cancel_event.is_set())
+            ):
                 raise RuntimeError("qwen-asr-service session was cancelled")
             data = self._provider._post_transcribe(
                 pcm16le_to_wav_bytes(pcm[offset : offset + chunk_bytes]),
                 self._hotwords,
                 timeout_s=self._provider.timeout_s,
+                cancel_event=self._abort_event,
+                external_cancel_event=self._cancel_event,
             )
             texts.append(str(data.get("text") or ""))
             if data.get("detected_language"):
@@ -353,6 +419,8 @@ class _QwenServiceRealtimeSession:
         with self._lock:
             self._cancelled = True
             self._pcm.clear()
+        self._abort_event.set()
+        self._preview_stop.set()
         self._preview_wake.set()
 
     @property
